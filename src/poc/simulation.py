@@ -959,6 +959,22 @@ class SimulationVerifier:
                 "in each body are relative to that body, not to the file:\n"
                 f"{callee_sources}\n"
             )
+        render_entry = getattr(
+            self._analyzer,
+            "render_repository_entry_closure",
+            None,
+        )
+        entry_text = render_entry() if callable(render_entry) else ""
+        if entry_text:
+            user_prompt += (
+                "\n\n## Repository Entry Chain to Simulate\n"
+                "If the status is `reachable`, simulate the bridge first and "
+                "check its guards and parameter bindings before judging the "
+                "reported path. A direct call to an internal report function "
+                "does not reproduce a proven bridge. A `candidate` or `unknown` "
+                "status is advisory evidence only.\n"
+                f"{entry_text}\n"
+            )
 
         # The generator's OWN claim of unreachability, if it emitted one.  It is
         # framed as a claim to falsify, never as a finding: an unreachability
@@ -1153,6 +1169,20 @@ class SimulationVerifier:
             path_conformance=conformance_text,
             source_context=self._source_context(analysis),
         )
+        render_entry = getattr(
+            self._analyzer,
+            "render_repository_entry_closure",
+            None,
+        )
+        entry_text = render_entry() if callable(render_entry) else ""
+        if entry_text:
+            user_prompt += (
+                "\n\n## Repository Entry Chain\n"
+                "If the status below is `reachable`, the refined POC must still "
+                "start at that entry and satisfy every listed bridge "
+                "constraint. Otherwise use the chain only as advisory evidence:\n"
+                f"{entry_text}\n"
+            )
         if selected_branches:
             blueprint = self._analyzer.format_selected_branch_blueprint(
                 selected_branches

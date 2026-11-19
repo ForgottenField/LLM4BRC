@@ -11,6 +11,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+from typing import Any
+
+from common.graph_types import CallSite
 
 
 @dataclass
@@ -28,15 +31,24 @@ class CallGraphNode:
     class_name: str = ""  # class name if is_method
 
 
-@dataclass
-class CallGraphEdge:
-    """A call from one function to another."""
+# Backward-compatible name. Both names refer to the one canonical call-site
+# object; no separate edge payload is created.
+CallGraphEdge = CallSite
 
-    caller: str  # qualified name of the caller
-    callee: str  # qualified name of the callee
-    file: str = ""  # source file of the call site
+
+@dataclass
+class UnresolvedCall:
+    """A call site whose callee could not be resolved.
+
+    Keeping unresolved calls in the graph is important for entry closure:
+    an empty caller set is not evidence that a function is a repository entry
+    when the graph has omitted an indirect or otherwise unresolved edge.
+    """
+
+    caller: str
+    file: str = ""
     line: int = 0
-    is_indirect: bool = False  # True for function pointer / virtual calls
+    reason: str = ""
 
 
 @dataclass
@@ -46,6 +58,9 @@ class CallGraph:
     functions: dict[str, CallGraphNode] = field(default_factory=dict)
     calls_by_caller: dict[str, list[CallGraphEdge]] = field(default_factory=dict)
     calls_by_callee: dict[str, list[CallGraphEdge]] = field(default_factory=dict)
+    call_sites: dict[str, CallSite] = field(default_factory=dict)
+    unresolved_calls: list[UnresolvedCall] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     # ------------------------------------------------------------------
     # Construction
@@ -76,15 +91,34 @@ class CallGraph:
             cg.calls_by_callee.setdefault(node.id, [])
 
         for c in raw.get("calls", []):
-            edge = CallGraphEdge(
+            edge = CallSite(
                 caller=c["caller"],
                 callee=c["callee"],
                 file=c.get("file", ""),
                 line=c.get("line", 0),
                 is_indirect=c.get("is_indirect", False),
+                call_site_id=c.get("call_site_id", ""),
             )
-            cg.calls_by_caller.setdefault(edge.caller, []).append(edge)
-            cg.calls_by_callee.setdefault(edge.callee, []).append(edge)
+            if not edge.callee:
+                cg.unresolved_calls.append(UnresolvedCall(
+                    caller=edge.caller,
+                    file=edge.file,
+                    line=edge.line,
+                    reason=(
+                        c.get("unresolved_reason")
+                        or "indirect or unresolved callee"
+                    ),
+                ))
+                continue
+            cg.add_call_site(edge)
+        for call in raw.get("unresolved_calls", []):
+            cg.unresolved_calls.append(UnresolvedCall(
+                caller=call.get("caller", ""),
+                file=call.get("file", ""),
+                line=int(call.get("line", 0) or 0),
+                reason=call.get("reason", ""),
+            ))
+        cg.metadata = dict(raw.get("metadata") or {})
 
         return cg
 
@@ -109,17 +143,47 @@ class CallGraph:
             cg.calls_by_callee.setdefault(node.id, [])
 
         for c in data.get("calls", []):
-            edge = CallGraphEdge(
+            edge = CallSite(
                 caller=c["caller"],
                 callee=c["callee"],
                 file=c.get("file", ""),
                 line=c.get("line", 0),
                 is_indirect=c.get("is_indirect", False),
+                call_site_id=c.get("call_site_id", ""),
             )
-            cg.calls_by_caller.setdefault(edge.caller, []).append(edge)
-            cg.calls_by_callee.setdefault(edge.callee, []).append(edge)
+            if not edge.callee:
+                cg.unresolved_calls.append(UnresolvedCall(
+                    caller=edge.caller,
+                    file=edge.file,
+                    line=edge.line,
+                    reason=(
+                        c.get("unresolved_reason")
+                        or "indirect or unresolved callee"
+                    ),
+                ))
+                continue
+            cg.add_call_site(edge)
+        for call in data.get("unresolved_calls", []):
+            cg.unresolved_calls.append(UnresolvedCall(
+                caller=call.get("caller", ""),
+                file=call.get("file", ""),
+                line=int(call.get("line", 0) or 0),
+                reason=call.get("reason", ""),
+            ))
+        cg.metadata = dict(data.get("metadata") or {})
 
         return cg
+
+    def add_call_site(self, site: CallSite) -> CallSite:
+        """Register one canonical call site and its two lookup directions."""
+
+        existing = self.call_sites.get(site.call_site_id)
+        if existing is not None:
+            return existing
+        self.call_sites[site.call_site_id] = site
+        self.calls_by_caller.setdefault(site.caller, []).append(site)
+        self.calls_by_callee.setdefault(site.callee, []).append(site)
+        return site
 
     # ------------------------------------------------------------------
     # Queries

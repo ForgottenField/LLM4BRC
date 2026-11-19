@@ -45,6 +45,9 @@ from semantic.domain_facts import (
     format_domain_facts,
     _is_macro_noise,
 )
+from semantic.entry_closure import (
+    render_entry_closure as _render_entry_closure,
+)
 from common.conditions import (
     constraints_conflict as _constraints_conflict,
     merge_state as _merge_state,
@@ -893,6 +896,18 @@ class FPAnalyzer:
         self, selections: list[dict] | None,
     ) -> str:
         return self._format_selected_branch_blueprint(selections)
+
+    def render_repository_entry_closure(self) -> str:
+        """Render the repository-entry bridge stored on the semantic context."""
+
+        bundle = self._global_constraint_bundle
+        semantic_context = (
+            getattr(bundle, "semantic_context", None)
+            if bundle is not None
+            else None
+        )
+        closure = getattr(semantic_context, "entry_closure", None)
+        return _render_entry_closure(closure)
 
     def extract_source_context(self, parsed, max_lines: int = 80) -> str:
         return self._source_extractor.extract(parsed).format_for_llm(

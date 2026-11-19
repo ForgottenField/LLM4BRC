@@ -207,6 +207,17 @@ The semantic context is currently advisory for the final verdict.  It can add
 structured evidence to the LLM prompt, but it does not independently flip a
 report to FP/TP unless an existing deterministic stage proves a contradiction.
 
+Before the bounded caller/callee context is built, `semantic.entry_closure`
+attempts to connect the report function to a repository entry through the
+project call graph. When a selected bridge exists, those functions replace the
+legacy three-level caller BFS as the caller context. The bounded caller BFS is
+retained only as a fallback for partial or missing entry closure.
+
+Entry closure is also rendered into constraint completion, POC generation, and
+LLM simulation prompts. It is serialized in the result JSON so the selected
+bridge, guards, parameter bindings, unresolved calls, and coverage status can
+be audited.
+
 ## 4. Remaining Work
 
 The current implementation is a bounded first version.  Remaining work:
@@ -224,9 +235,10 @@ The current implementation is a bounded first version.  Remaining work:
      reference counts.
 
 4. **Actual link-target proof**
-   - complete callsite enumeration from the linked target;
-   - indirect/virtual call resolution;
-   - an explicit unresolved external-call boundary.
+   - direct-call repository entry closure is implemented;
+   - indirect/virtual call target expansion remains incomplete;
+   - exported-symbol and link-target enumeration are still required before a
+     fully closed-world proof.
 
 5. **API contract persistence**
    - richer built-in and project-specific contract files;

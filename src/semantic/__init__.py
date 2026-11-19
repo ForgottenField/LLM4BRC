@@ -5,6 +5,11 @@ from semantic.closure import (
     infer_obligations,
     render_semantic_context,
 )
+from semantic.entry_closure import (
+    EntryClosureContext,
+    build_entry_closure,
+    render_entry_closure,
+)
 from semantic.ir import (
     Evidence,
     Expr,
@@ -18,6 +23,7 @@ from semantic.solver import solve_semantic_context, verify_obligation
 
 __all__ = [
     "Evidence",
+    "EntryClosureContext",
     "Expr",
     "FunctionContract",
     "GlobalInvariant",
@@ -25,8 +31,10 @@ __all__ = [
     "SemanticEffect",
     "StateFact",
     "build_semantic_context",
+    "build_entry_closure",
     "infer_obligations",
     "render_semantic_context",
+    "render_entry_closure",
     "solve_semantic_context",
     "verify_obligation",
 ]

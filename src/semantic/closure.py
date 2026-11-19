@@ -15,6 +15,11 @@ from semantic.api_contract_registry import (
 from semantic.function_contracts import extract_function_contracts
 from semantic.global_invariants import ApiFamilySpec, extract_global_invariants
 from common.symbols import short_name
+from semantic.entry_closure import (
+    EntryClosureContext,
+    build_entry_closure,
+    render_entry_closure,
+)
 from semantic.memory_state import extract_memory_states
 from report.models import ParsedReport
 from semantic.ownership_analysis import (
@@ -145,6 +150,54 @@ def collect_context_functions(
     return selected
 
 
+def collect_entry_context_functions(
+    sdg: SDG,
+    seeds: Iterable[str],
+    entry_closure: EntryClosureContext,
+    *,
+    callee_depth: int = 3,
+    max_functions: int = 24,
+) -> list[str]:
+    """Collect the selected entry bridge plus relevant callees.
+
+    The caller half of the legacy bounded BFS is intentionally absent: the
+    entry bridge is the caller context. Callee context remains bounded because
+    it enriches contracts and effects rather than proving entry reachability.
+    """
+
+    selected: list[str] = []
+    queue: list[tuple[str, int]] = []
+    for function in entry_closure.context_functions:
+        pdg = sdg.get_pdg(function)
+        canonical = pdg.function_name if pdg is not None else function
+        if canonical not in selected:
+            selected.append(canonical)
+            queue.append((canonical, 0))
+    for seed in seeds:
+        pdg = sdg.get_pdg(seed)
+        canonical = pdg.function_name if pdg is not None else seed
+        if canonical not in selected:
+            selected.append(canonical)
+            queue.append((canonical, 0))
+
+    visited: set[tuple[str, int]] = set()
+    while queue and len(selected) < max_functions:
+        function, depth = queue.pop(0)
+        if (function, depth) in visited:
+            continue
+        visited.add((function, depth))
+        pdg = sdg.get_pdg(function)
+        if pdg is None or depth >= callee_depth:
+            continue
+        for callee in _resolve_callees(sdg, pdg):
+            if callee not in selected:
+                if len(selected) >= max_functions:
+                    break
+                selected.append(callee)
+            queue.append((callee, depth + 1))
+    return selected
+
+
 def _build_defines(compile_commands: str | Path | None) -> tuple[str, ...]:
     if not compile_commands:
         return ()
@@ -240,6 +293,7 @@ def build_semantic_context(
     ownership_models: Iterable[OwnershipApiModel] | None = None,
     api_registry: ApiContractRegistry | None = None,
     obligations: Iterable[ProofObligation] | None = None,
+    entry_closure: EntryClosureContext | None = None,
     caller_depth: int = 3,
     callee_depth: int = 3,
     max_functions: int = 24,
@@ -278,13 +332,39 @@ def build_semantic_context(
         return context
 
     seeds = _event_functions(parsed, sdg)
-    context.context_functions = tuple(collect_context_functions(
+    closure = entry_closure or build_entry_closure(
+        parsed,
         sdg,
-        seeds,
-        caller_depth=caller_depth,
-        callee_depth=callee_depth,
-        max_functions=max_functions,
-    ))
+        source_root=source_root,
+    )
+    context.entry_closure = closure
+    if closure.closed_world:
+        context.scope = InvariantScope(
+            kind="linked_target",
+            name=scope_name,
+            closed_world=True,
+        )
+    if closure.selected is not None:
+        context.context_functions = tuple(collect_entry_context_functions(
+            sdg,
+            seeds,
+            closure,
+            callee_depth=callee_depth,
+            max_functions=max_functions,
+        ))
+    else:
+        context.context_functions = tuple(collect_context_functions(
+            sdg,
+            seeds,
+            caller_depth=caller_depth,
+            callee_depth=callee_depth,
+            max_functions=max_functions,
+        ))
+        context.missing_information.append(
+            "Repository entry closure is unavailable for the selected path; "
+            "the bounded caller-context fallback was used."
+        )
+    context.missing_information.extend(closure.missing_information)
     contracts = extract_function_contracts(
         sdg,
         context.context_functions,
@@ -392,6 +472,11 @@ def render_semantic_context(
         + (", ".join(context.build_defines) if context.build_defines else "(none)"),
         f"- Context functions: {len(context.context_functions)}",
     ]
+    entry_text = render_entry_closure(
+        getattr(context, "entry_closure", None)
+    )
+    if entry_text:
+        lines.extend(["", entry_text])
     if context.contracts:
         lines.append("### Function Contracts")
         for contract in context.contracts[:max_contracts]:

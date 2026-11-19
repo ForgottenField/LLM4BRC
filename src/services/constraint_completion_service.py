@@ -91,6 +91,21 @@ class ConstraintCompletionService:
                 "Use these as hard preconditions:\n"
                 f"{global_constraints}\n"
             )
+        render_entry = getattr(
+            analyzer,
+            "render_repository_entry_closure",
+            None,
+        )
+        entry_text = render_entry() if callable(render_entry) else ""
+        if entry_text:
+            prompt += (
+                "\n\n## Repository Entry Context\n"
+                "The following call chain connects the real repository entry "
+                "to the report entry. Concretize values so this chain is "
+                "feasible; do not replace it with a direct call to an internal "
+                "function.\n"
+                f"{entry_text}\n"
+            )
         if analyzer._lite_evidence:
             prompt += "\n\n" + analyzer._lite_evidence + "\n"
         if selected_branches:

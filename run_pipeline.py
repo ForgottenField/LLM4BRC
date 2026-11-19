@@ -142,6 +142,13 @@ def main():
         help="Path to an exact PDG JSON file; supplying it selects the exact "
              "backend.",
     )
+    parser.add_argument(
+        "--callgraph",
+        default=None,
+        help="Path to a native callgraph JSON artifact. If omitted, the "
+             "pipeline loads callgraph_<project>.json or derives a direct "
+             "call graph from the SDG.",
+    )
     parser.add_argument("--cfg-cache", default=None, help="Path to CFG cache JSON file")
     parser.add_argument("--max-path-attempts", type=int, default=10,
                         help="Path-traversal threshold: max candidate paths to explore "

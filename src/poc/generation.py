@@ -79,6 +79,22 @@ class PocGenerationService:
                 "the file:\n"
                 f"{callee_sources}\n"
             )
+        render_entry = getattr(
+            analyzer,
+            "render_repository_entry_closure",
+            None,
+        )
+        entry_text = render_entry() if callable(render_entry) else ""
+        if entry_text:
+            prompt += (
+                "\n\n## Repository Entry Chain\n"
+                "If the status below is `reachable`, start the test execution "
+                "through that entry, supply inputs that cause each listed call "
+                "edge, and follow the reported CSA path. Do not skip a proven "
+                "bridge by directly calling the reported internal function. A "
+                "`candidate` or `unknown` status is advisory evidence only.\n"
+                f"{entry_text}\n"
+            )
         if analyzer._lite_evidence:
             prompt += (
                 "\n\n## Lightweight AST / PDG-Lite Evidence\n"

@@ -39,6 +39,7 @@ from path.relevance import (
 )
 from graph.cfg.cache import CFGCacheSet
 from graph.cfg.feasibility import resolve_source_file_for_cfg
+from graph.callgraph.builder import ensure_callgraph
 from path.combinations import iter_combinations
 from constraints.report_bundle import render_bundle
 from semantic.domain_facts import extract_domain_facts, format_domain_facts
@@ -64,7 +65,7 @@ from pipeline.exploration import (
     _aggregate_exploration,
     _run_path_attempts,
 )
-from pipeline.layout import DEFAULT_PROJECTS_DIR, get_logger
+from pipeline.layout import DEFAULT_PROJECTS_DIR, REPO_ROOT, get_logger
 from pipeline.lite_graph import build_lite_graph
 from pipeline.models import (
     AssembledProject,
@@ -99,6 +100,17 @@ _MAX_PATH_ATTEMPTS_HARD_CAP = 10
 
 # Compatibility name used by tests and tools that patch the runner seam.
 _resolve_paths = resolve_paths
+
+
+def _entry_closure_dict(analyzer) -> dict | None:
+    """Return the serialized entry-closure context currently held by *analyzer*."""
+
+    bundle = getattr(analyzer, "_global_constraint_bundle", None)
+    semantic_context = getattr(bundle, "semantic_context", None)
+    closure = getattr(semantic_context, "entry_closure", None)
+    if hasattr(closure, "to_dict"):
+        return closure.to_dict()
+    return closure
 
 
 def _path_exploration_budget(
@@ -181,6 +193,7 @@ def _stage1_assemble(
     *,
     lite_graph=None,
     prefer_exact: bool = False,
+    callgraph_path: Path | None = None,
 ) -> AssembledProject:
     """Stage 1b: select the graph backend and load the available CFG cache."""
     # ── Stage 1 (cont.): load the SDG + the CFG cache ──
@@ -226,9 +239,30 @@ def _stage1_assemble(
             + " and no exact PDG artifact exists. Pass --pdg to use the exact "
               "fallback."
         )
+    effective_callgraph_path = (
+        callgraph_path
+        if callgraph_path is not None
+        else REPO_ROOT / f"callgraph_{source_root.name}.json"
+    )
+    if callgraph_path is not None and not callgraph_path.is_file():
+        raise ValueError(
+            f"Call graph artifact not found: {callgraph_path}"
+        )
+    callgraph = ensure_callgraph(
+        sdg,
+        artifact_path=effective_callgraph_path,
+        source=graph_backend,
+        closed_world=False,
+    )
     if lite_graph is not None:
         lite_graph.summary["selected_backend"] = graph_backend
         lite_graph.summary["exact_fallback_available"] = pdg_path is not None
+    logger.info(
+        "Call graph: %d functions, %d calls, %d unresolved",
+        len(callgraph.functions),
+        callgraph.metadata.get("call_count", 0),
+        len(callgraph.unresolved_calls),
+    )
     print(
         f"{stage_label(1)}: Loaded CFG ({len(cfg_cache)} fn) + "
         f"{graph_backend} SDG ({len(sdg.pdgs)} fn) "
@@ -457,7 +491,8 @@ def _stage5_branch_filter(segments, parsed_report, cfg_cache, sdg, slice_mask,
 
 def _stage6_gate(args, report_ref, segments, parsed_report, source_root, entry_fn,
                  t0, total_start, lite_graph=None,
-                 constraint_solution=None) -> ResultDocument | None:
+                 constraint_solution=None,
+                 entry_closure=None) -> ResultDocument | None:
     """Stage 6: the two deterministic FP gates, sharing one exit.
 
     Returns the result JSON when a gate fired, ``None`` otherwise.  ``t0`` is
@@ -556,6 +591,7 @@ def _stage6_gate(args, report_ref, segments, parsed_report, source_root, entry_f
             "algorithm": "conflict-driven",
             "entry_function": entry_fn,
             "bug_type": parsed_report.metadata.bug_type,
+            "entry_closure": entry_closure,
             "verdict": Verdict.FP.value,
             "verdict_reason": _fp_reason,
             "verdict_steps": (
@@ -762,6 +798,7 @@ def _stage7_gate(analyzer, parsed_report, args, report_ref, entry_fn, source_roo
             "algorithm": "conflict-driven",
             "entry_function": entry_fn,
             "bug_type": parsed_report.metadata.bug_type,
+            "entry_closure": _entry_closure_dict(analyzer),
             "semantic_feasibility": {
                 "decisive_fp": True,
                 "reason": semantic_fp_reason,
@@ -1064,7 +1101,6 @@ def _build_output_dict(
     loop_attempts = ctx.loop_attempts
     max_path_attempts = ctx.max_path_attempts
     full_space_explore = ctx.full_space_explore
-
     output = {
         **report_fields(report_ref),
         "algorithm": "conflict-driven",
@@ -1078,6 +1114,7 @@ def _build_output_dict(
             "global_constraint_solve": stage4.constraint_solution,
             "elapsed_sec": round(assumption_elapsed, 1),
         },
+        "entry_closure": _entry_closure_dict(ctx.analyzer),
         "branch_filter": {
             "num_segments": len(branch_results),
             "total_branches": total_b,
@@ -1256,6 +1293,11 @@ def process_report(args, report_path) -> ResultDocument:
         stage1.parsed_report,
         lite_graph=lite_graph,
         prefer_exact=bool(getattr(args, "pdg", None)),
+        callgraph_path=(
+            Path(args.callgraph).resolve()
+            if getattr(args, "callgraph", None)
+            else None
+        ),
     )
     entry_fn = _stage1_resolve_entry(stage1.entry_fn, project.sdg, stage1.parsed_report)
     segments = _stage2_segment(stage1.parsed_report, project.sdg, source_root)
@@ -1278,9 +1320,19 @@ def process_report(args, report_path) -> ResultDocument:
         project.cache_set, stage3.path_annotations, t0,
     )
 
-    early = _stage6_gate(args, report_ref, segments, stage1.parsed_report,
-                         source_root, entry_fn, t0, total_start, lite_graph,
-                         constraint_solution=stage4.constraint_solution)
+    early = _stage6_gate(
+        args,
+        report_ref,
+        segments,
+        stage1.parsed_report,
+        source_root,
+        entry_fn,
+        t0,
+        total_start,
+        lite_graph,
+        constraint_solution=stage4.constraint_solution,
+        entry_closure=_entry_closure_dict(analyzer),
+    )
     if early is not None:
         return early
 

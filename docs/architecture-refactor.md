@@ -130,6 +130,7 @@ and external tools, but new code must use the properties.
 | `services/path_analyzer.py` | analysis facade and compatibility API |
 | `services/path_selection_service.py` | candidate selection, merge checks, and reselection |
 | `services/assumption_feasibility_service.py` | CSA assumption checks and hard constraints |
+| `services/entry_closure_service.py` | repository entry discovery and call-chain context |
 | `path/rendering.py` | prompt-safe path evidence rendering |
 
 ### Slice projection cleanup
@@ -146,6 +147,7 @@ the full SDG rather than a second graph:
 Shared condition and symbol helpers now live under `common/`:
 
 ```text
+common/graph_types.py
 common/conditions.py
 common/literals.py
 common/symbols.py
@@ -158,6 +160,15 @@ This removes the previous reverse dependency:
 slice_mask -> path_analyzer
 ```
 
+### Canonical call-site identity
+
+Call-site facts are owned by `common.graph_types.CallSite`. A PDG call node
+stores `call_site_id` and a direct `call_site` reference; the call graph's
+forward and reverse indexes reference the same object. The legacy
+`CallGraphEdge` name is an alias for `CallSite`, and `PDGNode.callee` /
+`PDGNode.actual_params` remain compatibility projections for existing callers.
+No separate call-edge payload is created for a PDG-backed call site.
+
 ## 6. Soundness and Compatibility
 
 The refactor does not change:
@@ -167,7 +178,8 @@ The refactor does not change:
 - deterministic conflict semantics;
 - report-format behavior;
 - POC verification flow;
-- existing result JSON keys.
+- existing result JSON keys (with `entry_closure` added as an explicit
+  evidence block).
 
 The service layer returns `unknown` when its LLM dependency is unavailable or
 its structured response cannot be validated.
@@ -212,6 +224,7 @@ src/
   report/
   graph/
     cfg/
+    callgraph/
     pdg/
   path/
   validation/

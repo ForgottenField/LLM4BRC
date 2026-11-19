@@ -423,6 +423,7 @@ class TestFullRun:
         assert set(output) == {
             "report", "report_file", "finding",
             "algorithm", "entry_function", "bug_type",
+            "entry_closure",
             "assumption_check", "branch_filter", "path_selection",
             "slice_relevance", "context_insensitive",
             "total_elapsed_sec", "verification_status", "verification_flipped_to_fp",

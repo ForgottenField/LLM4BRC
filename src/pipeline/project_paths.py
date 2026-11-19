@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from graph.callgraph.builder import ensure_callgraph
 from graph.pdg.augment import augment_pdg_sdg
 from graph.pdg.loader import load_pdg, read_pdg_artifact_version
 from graph.pdg.models import PDG_ARTIFACT_VERSION, SDG
@@ -316,5 +317,15 @@ def load_sdg(path: Path) -> SDG:
     pdgs = load_pdg(str(path))
     sdg = SDG(pdgs=pdgs)
     augment_pdg_sdg(sdg)
+    artifact_name = (
+        path.name.replace("pdg_", "callgraph_", 1)
+        if path.name.startswith("pdg_")
+        else f"callgraph_{path.stem}.json"
+    )
+    ensure_callgraph(
+        sdg,
+        artifact_path=path.with_name(artifact_name),
+        source="exact-pdg",
+    )
     logger.info("Loaded SDG: %d functions", len(sdg.pdgs))
     return sdg

@@ -429,6 +429,7 @@ class SemanticContext:
     obligations: list[ProofObligation] = field(default_factory=list)
     results: list[VerificationResult] = field(default_factory=list)
     context_functions: tuple[str, ...] = ()
+    entry_closure: Any = None
     missing_information: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -451,5 +452,6 @@ class SemanticContext:
             "obligations": [item.to_dict() for item in self.obligations],
             "results": [item.to_dict() for item in self.results],
             "context_functions": list(self.context_functions),
+            "entry_closure": _jsonable(self.entry_closure),
             "missing_information": list(self.missing_information),
         }

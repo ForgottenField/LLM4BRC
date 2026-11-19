@@ -20,6 +20,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
+from common.graph_types import CallSite
+
 #: Version of the ``pdg_<project>.json`` artifact this code understands.  It
 #: MUST equal ``Metadata["version"]`` in
 #: ``src/csa_analysis/pdg/PDGBuilder.cpp`` — that constant is the
@@ -71,6 +73,10 @@ class PDGNode:
         callee: Qualified callee name (only when ``is_call`` is True).
         actual_params: Variable names passed as actual arguments (only when
             ``is_call`` is True). Positional order matches the call site.
+        call_site_id: Stable identity of the canonical call-site record. When
+            a call graph is attached, ``call_site`` points at the same
+            ``CallSite`` object indexed by that graph.
+        call_site: Runtime reference to the canonical call-site record.
         is_macro: True when the node's text was produced by a macro expansion
             (``SourceLocation::isMacroID``). ``source_line``/``source_col``
             still hold the *expansion* (call-site) coordinates; the fields
@@ -93,6 +99,12 @@ class PDGNode:
     is_call: bool = False
     callee: str = ""
     actual_params: list[str] = field(default_factory=list)
+    call_site_id: str = ""
+    call_site: CallSite | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
     is_macro: bool = False
     macro_name: str = ""
     macro_def_file: str = ""

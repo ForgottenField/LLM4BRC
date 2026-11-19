@@ -4,21 +4,34 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 BUILD_DIR="${BUILD_DIR:-build}"
-CLANG_DEV_HEADERS="/home/yanghq/poc_generation/.build-deps/usr/lib/llvm-14/include"
+CXX_BIN="${CXX:-clang++}"
+LLVM_CONFIG_BIN="${LLVM_CONFIG:-llvm-config}"
+CLANG_INCLUDE="${CLANG_INCLUDE:-/usr/lib/llvm-14/include}"
 
 mkdir -p "${BUILD_DIR}"
 
-LLVM_CXXFLAGS="$(llvm-config-14 --cxxflags 2>/dev/null || llvm-config --cxxflags)"
+if ! command -v "${CXX_BIN}" >/dev/null 2>&1; then
+  echo "C++ compiler not found: ${CXX_BIN}" >&2
+  exit 1
+fi
+if ! command -v "${LLVM_CONFIG_BIN}" >/dev/null 2>&1; then
+  echo "llvm-config not found: ${LLVM_CONFIG_BIN}" >&2
+  exit 1
+fi
+
+LLVM_CXXFLAGS="$("${LLVM_CONFIG_BIN}" --cxxflags)"
+LLVM_INCLUDE="$("${LLVM_CONFIG_BIN}" --includedir)"
+LLVM_LIBDIR="$("${LLVM_CONFIG_BIN}" --libdir)"
 
 echo "==> Building call_graph_builder ..."
 
-clang++-14 -o "${BUILD_DIR}/call_graph_builder" \
+"${CXX_BIN}" -o "${BUILD_DIR}/call_graph_builder" \
   ${LLVM_CXXFLAGS} \
-  -I/usr/lib/llvm-14/include \
-  -I"${CLANG_DEV_HEADERS}" \
-  -L/usr/lib/llvm-14/lib \
+  -I"${LLVM_INCLUDE}" \
+  -I"${CLANG_INCLUDE}" \
+  -L"${LLVM_LIBDIR}" \
   CallGraphBuilder.cpp \
-  -l:libclang-cpp.so.14 \
-  -lLLVM-14
+  -lclang-cpp \
+  -lLLVM
 
 echo "==> Tool built: ${BUILD_DIR}/call_graph_builder"

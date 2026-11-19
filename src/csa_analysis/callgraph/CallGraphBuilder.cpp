@@ -44,6 +44,7 @@ struct CallEdge {
   std::string sourceFile;
   unsigned sourceLine = 0;
   bool isIndirect = false;
+  std::string unresolvedReason;
 };
 
 // ---------------------------------------------------------------------------
@@ -140,8 +141,18 @@ public:
       callee = CE->getDirectCallee();
     }
 
-    if (!callee || !callee->getIdentifier())
-      return true; // indirect call, skip
+    if (!callee || !callee->getIdentifier()) {
+      // Preserve unresolved call sites. An absent caller edge must not be
+      // mistaken for "this function has no repository entry" by entry closure.
+      CallEdge Edge;
+      Edge.caller = FuncStack.back()->getQualifiedNameAsString();
+      Edge.sourceFile = getSourceFile(CE->getBeginLoc());
+      Edge.sourceLine = getSourceLine(CE->getBeginLoc());
+      Edge.isIndirect = true;
+      Edge.unresolvedReason = "indirect or unresolved callee";
+      Calls.push_back(std::move(Edge));
+      return true;
+    }
 
     callee = callee->getCanonicalDecl();
     caller = caller->getCanonicalDecl();
@@ -284,6 +295,10 @@ static void writeJSON(llvm::raw_ostream &OS,
   // Metadata
   llvm::json::Object Metadata;
   Metadata["compile_db"] = CompileDBPath;
+  Metadata["version"] = "1.0";
+  Metadata["source"] = "clang-callgraph";
+  Metadata["closed_world"] = false;
+  Metadata["complete"] = false;
   Metadata["function_count"] = (int64_t)Functions.size();
   Metadata["call_count"] = (int64_t)Calls.size();
   Root["metadata"] = std::move(Metadata);
@@ -319,6 +334,8 @@ static void writeJSON(llvm::raw_ostream &OS,
     CallObj["file"] = C.sourceFile;
     CallObj["line"] = (int64_t)C.sourceLine;
     CallObj["is_indirect"] = C.isIndirect;
+    if (!C.unresolvedReason.empty())
+      CallObj["unresolved_reason"] = C.unresolvedReason;
     CallsArr.push_back(std::move(CallObj));
   }
   Root["calls"] = std::move(CallsArr);
