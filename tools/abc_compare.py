@@ -40,8 +40,8 @@ from run_pipeline import (  # noqa: E402
     CFGCacheSet, resolve_source_file_for_cfg, build_slice_mask,
     build_dense_path_annotations, load_sdg, parse_report, run_branch_filter,
 )
-from fp_analysis.cfg_feasibility import segment_path  # noqa: E402
-from fp_analysis.path_space import (  # noqa: E402
+from graph.cfg.feasibility import segment_path  # noqa: E402
+from path.space import (  # noqa: E402
     annotate_ci_groups, collect_path_space,
 )
 

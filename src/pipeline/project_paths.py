@@ -17,9 +17,9 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from fp_analysis.pdg_augment import augment_pdg_sdg
-from fp_analysis.pdg_loader import load_pdg, read_pdg_artifact_version
-from fp_analysis.pdg_models import PDG_ARTIFACT_VERSION, SDG
+from graph.pdg.augment import augment_pdg_sdg
+from graph.pdg.loader import load_pdg, read_pdg_artifact_version
+from graph.pdg.models import PDG_ARTIFACT_VERSION, SDG
 from report_frontend import ReportFrontend, ReportFrontendError, ReportRef
 
 from pipeline.layout import REPO_ROOT, get_logger
@@ -299,7 +299,7 @@ def resolve_cfg_cache(source_root: Path, entry_fn_name: str) -> Path | None:
 
 
 def load_cfg_cache(path: Path) -> dict:
-    from fp_analysis.cfg_feasibility import _load_cfg_cache
+    from graph.cfg.feasibility import _load_cfg_cache
     if not path.exists():
         logger.error("CFG cache not found: %s", path)
         return {}

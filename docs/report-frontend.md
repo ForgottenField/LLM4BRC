@@ -19,7 +19,7 @@
 | 注册与探测 | `registry.py` | 适配器注册表、`sniff()` 打分、歧义处理、`--report-format` 覆盖 |
 | 门面 | `frontend.py` | `ReportFrontend.load()/expand()/iter_findings()`、`ReportRef`（`<path>::<finding>` 寻址）、`LoadedReport` |
 | 错误 | `errors.py` | 失败一律抛这一族异常，绝不漏出 `json.JSONDecodeError` 之类 |
-| 兼容层 | `fp_analysis/report_bridge.py` | 把规范模型**渲染回**流水线已有的 `ParsedReport`/`BugPath` |
+| 兼容层 | `report/bridge.py` | 把规范模型**渲染回**流水线已有的 `ParsedReport`/`BugPath` |
 | 内省 | `adapters/base.py` | `--list-formats` 的表格 |
 
 约 2900 行（含适配器与测试驱动的注释），其中 CSA 适配器是**原解析器的 v2**：文档走法一字未改，
@@ -129,7 +129,7 @@ HTML 形状**。当时实际做的是后者——把 CodeQL 的 finding 手工�
 
 **调用方按用途取用：要么接受强证据，要么接受"不知道"。** `shared_model(root)` 是给
 "一个 root 上解析几万次"的调用方准备的单例（管线每条路径事件、每个 SDG 函数各解析一次）；
-`fp_analysis/cfg_feasibility._resolve_local_path` 是它在本管线里的消费者，**只接受
+`graph/cfg/feasibility._resolve_local_path` 是它在本管线里的消费者，**只接受
 `STRONG_STRATEGIES`**，弱命中一律返回 `None`。理由是这两者的下游不同：拿到 `None` 时事件会走
 按行号匹配的兜底，而那条兜底**被限制在"报告自己提到的文件"里**；接受一个 `basename` 猜测则等于
 把 `/usr/include/fmt/core.h` 断言成树里某个无关的 `core.h`，并直接把它当权威用于函数归因。
@@ -222,7 +222,7 @@ ReportRef.parse("/x/faiss.sarif::cpp/leap-year@AlignedTable.h:66")
 ## 6. 兼容层：`report_bridge`
 
 流水线是 26k 行、按 `ParsedReport` 与那串字典写的。把它们改成读规范模型是**正确的终态**，
-也是一次不可能一次落地的改动。所以流水线保留自己的接口，`fp_analysis/report_bridge.py`
+也是一次不可能一次落地的改动。所以流水线保留自己的接口，`report/bridge.py`
 就是那条缝——它把规范 finding 渲染回各阶段期待的那串字典。两条后果必须说清：
 
 - **CSA 进、逐字节原样出**：每个 legacy 字段都从类型化步骤重建，其中三处（循环/三元的
@@ -299,9 +299,9 @@ python3 run_pipeline.py --list-findings --report x.sarif
 | 6a 自相矛盾门 | `report_consistency._read_source` | claim 所在文件的行走 `model.lines` |
 | 6b 入口状态门 | `entry_state.detect_fabricated_entry_state` | 用 `code_model_of(parsed)` 解析 bug 文件、`model.lines` 读它；弱命中返回 `None`（"查不了"，不是"没有"） |
 | 路径渲染 | `cfg_models.BugReportPath.source_between` | `code_model.lines` |
-| constraint-completion prompt | `path_analyzer._build_event_source_index` | 事件源码索引 |
+| constraint-completion prompt | `services.path_analyzer._build_event_source_index` | 事件源码索引 |
 | POC 生成 / 审计 prompt | `source_context.SourceContextExtractor` | 主文件窗口、companion 窗口、被调函数体（`function_files` 先问 PDG 索引，再问树索引；不再 `rglob` 猜、不再拼 `-inl.h`） |
-| 模拟验证的步骤清单 | `simulation_verifier._csa_step_rows` | 按 **(file, line)** 查——此前只按行号，文件 B 的步会看到文件 A 的同行 |
+| 模拟验证的步骤清单 | `poc.simulation._csa_step_rows` | 按 **(file, line)** 查——此前只按行号，文件 B 的步会看到文件 A 的同行 |
 | 兼容层片段 | `report_bridge.source_snippets` | `loaded.code.snippet()`（embedded 优先，`raw` 仅兜底） |
 | 脚本 / 流水线入口 | `run_path_selection.main`、`pipeline.runner.process_report`、`pipeline.stages.parse_report`、`pipeline.project_paths._resolve_paths` | `ReportFrontend.load`/`expand`（一个 finding 一个工作单元）、`ReportRef` 的 `os.PathLike` 表面、`LoadedReport.code`（结果 JSON 的 `code_model` 块由它出） |
 
@@ -331,7 +331,7 @@ python3 run_pipeline.py --list-findings --report x.sarif
    现有消费者：`cfg_feasibility._resolve_local_path`、`cfg_cache_set`、`build_project_deps`、
    `run_path_selection._resolve_source_file_for_cfg`、`report_consistency._read_source`、
    `source_context._resolve_to_local`、`entry_state._resolve_local`、`cfg_models.source_between`、
-   `path_analyzer._build_event_source_index`、`simulation_verifier._csa_step_rows`。
+   `services.path_analyzer._build_event_source_index`、`poc.simulation._csa_step_rows`。
    **新增路径解析前先找这里**——第 256 行的
    教训是这套阶梯曾经"看起来只有一套"，而实际上 `cfg_feasibility` 里还留着一份只会剥前缀的
    旧实现：CSA 的绝对路径它照样能过，所以 211 份 CSA 语料全绿，只有真 CodeQL 报告进来才暴露

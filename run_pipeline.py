@@ -50,7 +50,7 @@ HERE = _HERE
 # re-bound here because the harness tools (tools/abc_compare.py,
 # tools/replay_steps1to6.py, tools/probe_report_consistency.py) and the CLI tests
 # (tests/test_report_frontend/test_cli_integration.py,
-# tests/test_fp_analysis/test_location_only_verdict.py) import them from this
+# tests/test_analysis/test_location_only_verdict.py) import them from this
 # module.  Keeping the block means the move changed no import site.  A test
 # asserts each alias is the *same object* as the pipeline module's attribute, so
 # it cannot rot into a second, divergent definition.
@@ -59,9 +59,9 @@ HERE = _HERE
 # _resolve_source_file_for_cfg, build_dense_path_annotations): the tools got
 # those from this module's import block before the refactor, so they are kept
 # pointing at their real home rather than re-exported through the pipeline.
-from fp_analysis.cfg_cache_set import CFGCacheSet  # noqa: F401
-from fp_analysis.cfg_feasibility import resolve_source_file_for_cfg  # noqa: F401
-from fp_analysis.path_seed_extractor import build_dense_path_annotations  # noqa: F401
+from graph.cfg.cache import CFGCacheSet  # noqa: F401
+from graph.cfg.feasibility import resolve_source_file_for_cfg  # noqa: F401
+from path.seeds import build_dense_path_annotations  # noqa: F401
 from llm_client.config import PROVIDER_SPECS, provider_spec
 from llm_client.credentials import DEFAULT_API_KEY_FILE, load_api_key
 from report_frontend import ReportFrontend, ReportRef  # noqa: F401

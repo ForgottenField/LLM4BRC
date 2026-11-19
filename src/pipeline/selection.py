@@ -18,15 +18,15 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from fp_analysis.models import CompletedPath
-from fp_analysis.path_analyzer import (
+from report.models import CompletedPath
+from services.path_analyzer import (
     FPAnalyzer,
     PathSelectionUnavailable,
     PathSpaceExhausted,
 )
-from fp_analysis.prompt_templates import parse_poc_unreachable_note
-from fp_analysis.simulation_verifier import SimulationVerifier
-from fp_analysis.slice_mask import SliceMask
+from prompts.templates import parse_poc_unreachable_note
+from poc.simulation import SimulationVerifier
+from graph.pdg.slice_mask import SliceMask
 
 from pipeline.layout import get_logger
 from pipeline.stages import stage_step

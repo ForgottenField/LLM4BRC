@@ -155,8 +155,8 @@ def main(argv: list[str]) -> int:
             notes.append("bound==1 — collapsed or genuinely branch-free (check "
                          "segments/branches)")
         if row["capped"]:
-            notes.append(f"capped — a segment hit the 200-candidate cap, so the "
-                         f"bound is a truncated LOWER bound")
+            notes.append("capped — a segment hit the 200-candidate cap, so the "
+                         "bound is a truncated LOWER bound")
         if "遍历超限" in row["step"]:
             notes.append(f"traversal limit reached after {row['attempts']} "
                          f"attempt(s) — UNKNOWN is the honest verdict here")

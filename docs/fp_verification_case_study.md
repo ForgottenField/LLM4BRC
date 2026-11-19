@@ -3,7 +3,7 @@
 > **历史文档（案例本身仍然有效，机制描述已过时）。** 本文记录的是「模拟执行多轮未触发即把
 > TP 翻转为 FP」这一代机制；该翻转已在后续设计中**移除**——模拟验证现在只产出
 > `VERIFIED/UNVERIFIED` 证据，`POC 路径不一致`只回灌重生成，**永不翻 FP**（见
-> `simulation_verifier.py` 的模块文档与 [`docs/pipeline-stages.md`](pipeline-stages.md) §8）。
+> `poc/simulation.py` 的模块文档与 [`docs/pipeline-stages.md`](pipeline-stages.md) §8）。
 > 两个案例「为什么是 FP」的源码推理依然成立；它们现在由阶段 6/7 的确定性/语义闸门或阶段 9 的
 > 路径空间推广得出。文中的 `verification_flipped_to_fp` 字段在结果 JSON 中已不存在。
 
@@ -238,8 +238,8 @@ TEST(XlogEveryNThreadEntryTest, UninitializedThreadLocalMap) {
 
 ## 附：本案例分析相关的产出文件
 
-- `src/fp_analysis/simulation_verifier.py` —— 模拟执行 + 反馈循环模块
-- `src/fp_analysis/prompt_templates.py` —— `SIMULATION_*` / `SIMULATION_REFINE_*` 提示词
+- `src/poc/simulation.py` —— 模拟执行 + 反馈循环模块
+- `src/prompts/templates.py` —— `SIMULATION_*` / `SIMULATION_REFINE_*` 提示词
 - `run_pipeline.py` —— 验证阶段接入模拟环节，并在反馈判定未触发时翻转 verdict 为 FP
 - `output/path_selection_report-MemoryTest.cpp-Destroy-2-1.json`、`output/path_selection_report-XlogTest.cpp-xlogEveryNThreadEntry-20-1.json`
 - `output/poc_report-XlogTest.cpp-xlogEveryNThreadEntry-20-1.cpp`（XlogTest POC，编译通过）

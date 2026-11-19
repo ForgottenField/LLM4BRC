@@ -28,11 +28,20 @@ dev = [
 where = ["src"]
 include = [
   "csa_analysis*",
-  "fp_analysis*",
+  "common*",
+  "constraints*",
+  "graph*",
   "llm_client*",
+  "path*",
+  "poc*",
   "pipeline*",
+  "prompts*",
+  "report*",
   "report_frontend*",
+  "semantic*",
+  "services*",
   "tree_sitter_backend*",
+  "validation*",
 ]
 
 [tool.pytest.ini_options]

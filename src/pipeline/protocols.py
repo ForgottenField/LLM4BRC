@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
-from fp_analysis.models import AnalysisResult, CompletedPath
-from fp_analysis.pdg_models import SDG
+from report.models import AnalysisResult, CompletedPath
+from graph.pdg.models import SDG
 
 
 class PathAnalyzerPort(Protocol):
@@ -15,6 +15,8 @@ class PathAnalyzerPort(Protocol):
     project_name: str
     domain_facts_text: str
     lite_evidence: str
+    global_constraint_bundle: Any
+    global_constraint_solution: dict | None
 
     @property
     def sdg(self) -> SDG | None: ...
@@ -62,3 +64,5 @@ class PathAnalyzerPort(Protocol):
     ) -> AnalysisResult: ...
 
     def generate_poc(self, *args, **kwargs) -> str: ...
+
+    def solve_semantic_obligations(self, *args, **kwargs) -> dict: ...

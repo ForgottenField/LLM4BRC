@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from fp_analysis.pdg_models import (
+from graph.pdg.models import (
     ControlDepEdge,
     DefUseEdge,
     FunctionPDG,

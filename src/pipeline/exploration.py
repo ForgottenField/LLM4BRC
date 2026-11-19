@@ -15,7 +15,7 @@ across paths, and it does so with two rules that took real defects to get right:
   the callee's code rather than about the enumerated branch directions.
 
 Both rules are stated in ``docs/pipeline-stages.md`` §8 and both are load-bearing;
-the tests in ``tests/test_fp_analysis/test_process_report_characterization.py``
+the tests in ``tests/test_analysis/test_process_report_characterization.py``
 pin the exits.
 
 **The loop's body is verbatim.**  It rebinds ``verdict``, ``selections``,
@@ -29,9 +29,9 @@ and the ``continue``s are what make that hard to see.
 
 from __future__ import annotations
 
-from fp_analysis.cause_invariance import cause_invariant, extract_deref_pointer
-from fp_analysis.combination_enum import combo_signature
-from fp_analysis.report_consistency import evaluate_control_direction_conflicts
+from path.cause_invariance import cause_invariant, extract_deref_pointer
+from path.combinations import combo_signature
+from validation.report_consistency import evaluate_control_direction_conflicts
 
 from pipeline.models import (
     ExplorationState,

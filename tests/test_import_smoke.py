@@ -9,7 +9,12 @@ import json
 def test_canonical_packages_import() -> None:
     for module_name in (
         "csa_analysis",
-        "fp_analysis",
+        "common",
+        "graph",
+        "path",
+        "constraints",
+        "semantic",
+        "services",
         "llm_client",
         "pipeline",
         "report_frontend",

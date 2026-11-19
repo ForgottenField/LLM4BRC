@@ -12,25 +12,27 @@ This repository builds an LLM-assisted **false-positive (FP) detection and proof
 with (one report model for every analyzer + the code a report names); read it before touching
 report parsing, path resolution, or the build tool's seed selection.
 
-The source tree uses a standard `src/` layout with peer packages
-`csa_analysis`, `fp_analysis`, `llm_client`, `pipeline`, and
-`report_frontend`. Dependencies and test configuration are declared in
+The source tree uses a standard `src/` layout split into `common`, `report`,
+`graph`, `path`, `validation`, `constraints`, `semantic`, `poc`, `prompts`,
+`services`, `csa_analysis`, `llm_client`, `pipeline`, `report_frontend`, and
+`tree_sitter_backend`. Dependencies and test configuration are declared in
 `pyproject.toml`.
 
 ## Commands
 
 The project targets the local Python 3.13 environment and uses a standard
 `src/` layout. Dependencies are declared in `pyproject.toml`. Install it for
-development with `python3 -m pip install -e ".[dev]"`. The top-level packages
-`csa_analysis`, `fp_analysis`, `llm_client`, `pipeline`, and `report_frontend`
-are the canonical import paths.
+development with `python3 -m pip install -e ".[dev]"`. The packages under
+`src/common`, `src/report`, `src/graph`, `src/path`, `src/validation`,
+`src/constraints`, `src/semantic`, `src/poc`, `src/prompts`, and `src/services`
+are the canonical analysis import paths.
 
 ```bash
 # Run all tests
 python3 -m pytest tests/
 
 # Single test file / single test
-python3 -m pytest tests/test_fp_analysis/test_conflict_checker.py
+python3 -m pytest tests/test_analysis/test_conflict_checker.py
 python3 -m pytest tests/test_factory.py::TestProviderFactory::test_create_gpt_provider
 
 # Deterministic-stage regression (no LLM) — see docs/pipeline-stages.md §9
@@ -98,7 +100,7 @@ canonical numbering + stages 1–5 drivers), `selection` (stages 9/10 drivers + 
 `exploration` (the attempt loop + the post-loop aggregation), `runner` (`process_report` — the ten
 stages as ten calls), `batch` (work-item collection + the batch driver), and the typed
 `outcomes`/`schemas`/`protocols` contracts. The engine exposes a public analyzer facade and
-delegates LLM response parsing to `fp_analysis/llm_response.py`.
+delegates LLM response parsing to `common/llm_response.py`.
 
 **The authoritative description of the method lives in
 [`docs/pipeline-stages.md`](docs/pipeline-stages.md)** — stage-by-stage inputs, outputs, verdict
@@ -135,7 +137,7 @@ aliased to the state carriers at the top and written back once at the bottom
 
 **The compat shim in the script is a contract, not leftovers.** `tools/{replay_steps1to6,
 abc_compare,probe_report_consistency}.py` and both CLI test files import 20 names from
-`run_path_selection`; `tests/test_fp_analysis/test_pipeline_shim.py` derives that list from the
+`run_path_selection`; `tests/test_analysis/test_pipeline_shim.py` derives that list from the
 consumers' own source and asserts each alias is the *same object* as the pipeline module's
 attribute, so the block cannot be deleted as dead code. Note the flip side when patching in a test:
 **a patch must target the module that makes the call.** `process_report`'s `_resolve_paths` and
@@ -170,7 +172,7 @@ One canonical model for **every** static analyzer's report, plus the code the re
 - **Facade**: `frontend` (`ReportFrontend.load`/`expand`/`iter_findings`, `LoadedReport`,
   `ReportRef` = `<path>::<finding>`, `os.PathLike` so existing `Path(...)`/`.stem` call sites keep working).
 
-**The pipeline still reads `ParsedReport`/`BugPath`**: `fp_analysis/report_bridge` renders the
+**The pipeline still reads `ParsedReport`/`BugPath`**: `report/bridge.py` renders the
 canonical finding back into the legacy dicts the 26k lines below stage 1 expect — losslessly for CSA
 (golden-tested), and *without inventing* the fields a non-CSA format does not have (a SARIF finding
 has no error-start step, no `Calling 'X'` wording, no branch direction), so the stages that look for
@@ -180,8 +182,8 @@ them stay conservative.
 C++ plugins (`checker/` reachability, `callgraph/`, `pdg/`) built via their `build.sh` scripts.
 **These are the producers of `pdg_<project>.json` / `cfg_cache/` — keep the sources and build.sh.**
 
-### `fp_analysis/` — core FP-detection + POC pipeline
-The heart of the repo. `FPAnalyzer` (`path_analyzer.py`) orchestrates LLM-driven path selection and
+### Core analysis packages
+The heart of the repo. `FPAnalyzer` (`services/path_analyzer.py`) orchestrates LLM-driven path selection and
 POC generation. Supporting modules group by role (see `docs/pipeline-stages.md` for which stage each
 serves):
 
@@ -191,14 +193,14 @@ serves):
   JSON's shape; it never imports the entry script. See the section below and
   `docs/pipeline-stages.md` §1.
 
-- **PDG/SDG + slicing**: `pdg_models`, `pdg_loader`, `pdg_augment`, `slicer`, `slice_mask`, `path_seed_extractor`.
-- **CFG + segmentation**: `cfg_models`, `cfg_parser`, `cfg_feasibility`, `cfg_cache_set`, `cfg_branch_models`, `cfg_branch_extractor`, `condition_extractor`.
-- **Conflict/constraint checking**: `conflict_checker`, `conflict_models`, `conflict_learner`, `constraint_miner`, `constraint_models`, `constraint_cache`, `structural_pruning`.
-- **Path space + selection**: `path_space`, `branch_relevance`, `cause_invariance`, `shortest_path`, `combination_enum`.
-- **Gates**: `report_consistency` (stage 6a), `entry_state` (stage 6b), `domain_facts` (stage 7 supplement).
-- **Simulation**: `simulation_verifier`.
-- **Parsing/support**: `source_context`, `models`, `prompt_templates` — plus
-  `html_parser`, which is now only a **compatibility shim** over `report_frontend` + `report_bridge`
+- **PDG/SDG + slicing**: `graph/pdg/{models,loader,augment,slicer,slice_mask,slice_pruner}.py`.
+- **CFG + segmentation**: `graph/cfg/{models,parser,feasibility,cache,branch_models,branch_extractor,conditions}.py`.
+- **Conflict/constraint checking**: `validation/{conflicts,conflict_models,conflict_learner,structural_pruning}.py`, plus `constraints/`.
+- **Path space + selection**: `path/{space,relevance,cause_invariance,shortest_path,combinations}.py`.
+- **Gates**: `validation/report_consistency.py` (stage 6a), `validation/entry_state.py` (stage 6b), `semantic/domain_facts.py` (stage 7 supplement).
+- **Simulation**: `poc/simulation.py`.
+- **Parsing/support**: `report/source_context.py`, `report/models.py`, `prompts/templates.py` — plus
+  `report/html_parser.py`, which is now only a **compatibility shim** over `report_frontend` + `report.bridge`
   (its parsing moved to `report_frontend/adapters/csa_html`). New code should use the frontend
   directly; the shim exists so the existing call sites and tests did not have to churn in the same
   change as the formats refactor. `report_bridge` is the *pipeline-wide* seam of the same kind.
@@ -216,7 +218,7 @@ and `--llm-timeout`.
 ## Data artifacts
 
 - `tree_sitter_backend` — the default bounded fast path. It has no imports from
-  `fp_analysis`, `pipeline`, or `report_frontend`; `pipeline/lite_graph.py`
+  the analysis packages, `pipeline`, or `report_frontend`; `pipeline/lite_graph.py`
   adapts its detached AST/PDG-Lite output to the existing SDG contract. Native
   parsing runs in an isolated worker and can be replaced by the exact backend
   when it fails or does not cover the report entry. It requires
@@ -278,7 +280,7 @@ rebuildable artifacts, documented in `docs/pipeline-stages.md`.
   - a `steps_satisfied` COUNT: on 484-2 the model wrote `steps_satisfied: 0` next to 11 mismatch rows for 110 steps, meaning "the path as a whole is not reproduced" rather than "11 of 110 steps hold", and the arithmetic check rejected the round.
   Keep the aggregate to `steps_checked` (it must equal the rendered step count — a partial audit must not look like a pass) plus the mismatch LIST, which is the audit of record and the regeneration feedback. A `steps_satisfied` volunteered by the model is tolerated and ignored. The gate is *stronger* than the old one where it matters: `path_conformance_ok` is now derived from the list (a `False` with an empty list, a duplicate or out-of-range step index, or `steps_checked` ≠ N all mark the round `parse_degraded`, which the conformance gate already treats as "no evidence — regenerate, never TP", never an FP flip).
 - **Prompt rendering is capped** (`_MAX_RENDERED_DECISIONS`, `_MAX_RENDERED_STATE_CHARS` in `path_analyzer`). Real path spaces reach tens of thousands of branches per segment, and the LLM's `established_state` can be megabytes; rendering it all overflowed the model context. Do not remove the caps — the model still gets the counts and the leading decisions.
-- **Branch extraction expands only what the reported path can reach** (A/B/C in `cfg_branch_extractor`). A pure line-range scan inside a segment pulled in the *untaken* arms of every `if` in it: on `read_index`-484-2 that put 89.7% of segment 21's nodes under `read_ivf_header` at L825, inside an `IwSh` body the report demonstrably skips, and 68% of the whole tree inside libstdc++ (the `FAISS_THROW_IF_NOT` macro's `std::string` bookkeeping resolves by bare name to `std::vector::resize`). Three rules, all conservative:
+- **Branch extraction expands only what the reported path can reach** (A/B/C in `graph.cfg.branch_extractor`). A pure line-range scan inside a segment pulled in the *untaken* arms of every `if` in it: on `read_index`-484-2 that put 89.7% of segment 21's nodes under `read_ivf_header` at L825, inside an `IwSh` body the report demonstrably skips, and 68% of the whole tree inside libstdc++ (the `FAISS_THROW_IF_NOT` macro's `std::string` bookkeeping resolves by bare name to `std::vector::resize`). Three rules, all conservative:
   - **(A) reachability** — `_on_path_lines(fn)` walks the function's CFG from `entry_block_id` and, at every branch block with a CSA decision, follows `successors[0]` for *true* and `successors[1]` for *false*. That ordering is Clang's convention and is **verified**, not assumed: a ternary came out as `[IndexIDMap2, IndexIDMap]` = `[then, else]`. Clang also splits `a || b` into one block per operand, so a line may own several blocks — only prune when every decided line on the block agrees. If `exit_block_id` turns out unreachable, or a segment's `line_end` is not on the path, A **returns `None` and prunes nothing** (with a `logger.warning`): a wrong successor order then shows up as a sanity failure, never as silently-missing code.
     - **A rests on a pairing that does not always hold, so it verifies it.** The walk pairs CFG block `B<n>` with the PDG nodes whose `block_id == n`, but the two come from *different frontends*: the cache from `clang -cc1 -analyze -analyzer-checker=debug.DumpCFG`, which inserts implicit/temporary-dtor and `do ... while` scope blocks; the PDG from PDGBuilder's `CFG::buildCFG` with default `BuildOptions`, which does not. Every inserted block shifts all later ids — silently, without breaking any parse. On the faiss cache 984/1000 functions disagree (median shift 1–2 blocks, i.e. the EXIT/ENTRY blocks), and the large ones drift badly: for `read_index` the PDG puts `fourcc("IxFI")` (L507) in block 1161 where the cache has the L755 `snprintf` body, the ladder is really at `B1295`, and the total shift is 414. `_alignment_score` therefore compares the two numberings by *content* (Clang emits one statement per subexpression, so a block "agrees" when one of its statements is a substring of a PDG expression recorded for the same id) and A stays off for a function unless ≥ `_MIN_ALIGNED_BLOCKS` (5) blocks are comparable and ≥ `_MIN_ALIGNMENT` (0.7) of them agree. On faiss that is only the small functions — `read_index` scores 0.17, so **A is currently inert on the faiss reports and B/C carry the reduction**. Making A effective needs the block graph to come from the PDG side (emit per-function block id → source lines + successors in `pdg_<project>.json`), not from the cache; do not "fix" it by trusting the ids again.
   - **(B) slice retention** — beyond `shallow_callee_depth` (default 1), a callee is expanded only if `slice_mask.pdg_retained_nodes` kept it. 99.9% of the 484-2 root branches had an unretained callee.

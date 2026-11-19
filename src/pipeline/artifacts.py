@@ -17,7 +17,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from fp_analysis.models import code_model_of
+from report.models import code_model_of
 from report_frontend import ReportRef
 
 from pipeline.io import write_json_atomic

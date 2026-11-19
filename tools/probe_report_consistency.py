@@ -36,12 +36,12 @@ from run_pipeline import (  # noqa: E402
     CFGCacheSet, _check_pdg_artifact_version, resolve_source_file_for_cfg,
     build_slice_mask, load_sdg, parse_report, run_branch_filter,
 )
-from fp_analysis.cfg_feasibility import segment_path  # noqa: E402
-from fp_analysis.entry_state import (  # noqa: E402
+from graph.cfg.feasibility import segment_path  # noqa: E402
+from validation.entry_state import (  # noqa: E402
     detect_fabricated_entry_state,
 )
-from fp_analysis.models import code_model_of  # noqa: E402
-from fp_analysis.report_consistency import (  # noqa: E402
+from report.models import code_model_of  # noqa: E402
+from validation.report_consistency import (  # noqa: E402
     condition_claims, detect_report_contradictions,
 )
 

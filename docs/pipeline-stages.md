@@ -508,11 +508,11 @@ makes the whole combination infeasible before POC generation.
 |---|---|---|
 | F1 | 阶段 6b（`entry_state.py`） | **确定性**判定：入口 null 假设 + 报告自己穿过必然终止的检查 ⇒ 枚举前 FP |
 | F2 | `source_context.extract_callee_sources` | 把报告 `Calling 'X'` 事件的**真实函数体**同时喂给 10c 生成器与 10d 审计器（原来两边都只看到 bug 文件，`time.cc` 等**异名文件**里的被调函数对审计器不可见——这正是"输出参数未写入"的错误断言得以存活的原因） |
-| F3 | `prompt_templates` | 生成提示词新增禁用捷径 (e)（按**取值来源**判：不能靠"自造入口状态"让前提成立）；规则 9 改为把 `// POC_UNREACHABLE: <理由>` 写在**首行**；模拟提示词新增"入口状态制造"条款与**调用结果的 ASSUMPTION** 条款（报告假设某次调用"返回但未写输出参数"时必须对照真实函数体验证） |
-| F4 | `simulation_verifier._is_manufactured_trigger` | The audit emits `bug_value_source` and distinguishes `report_path_argument` from `poc_argument`. A null literal explicitly initialized in the reported path is validated deterministically against the report events and cannot be reclassified as POC invention. Only a trigger absent from the report path and supplied solely by the POC may flip TP to FP. |
+| F3 | `prompts/templates.py` | 生成提示词新增禁用捷径 (e)（按**取值来源**判：不能靠"自造入口状态"让前提成立）；规则 9 改为把 `// POC_UNREACHABLE: <理由>` 写在**首行**；模拟提示词新增"入口状态制造"条款与**调用结果的 ASSUMPTION** 条款（报告假设某次调用"返回但未写输出参数"时必须对照真实函数体验证） |
+| F4 | `poc.simulation._is_manufactured_trigger` | The audit emits `bug_value_source` and distinguishes `report_path_argument` from `poc_argument`. A null literal explicitly initialized in the reported path is validated deterministically against the report events and cannot be reclassified as POC invention. Only a trigger absent from the report path and supplied solely by the POC may flip TP to FP. |
 
 **生成器自我声明的通道**（F3 的消费者）：`// POC_UNREACHABLE:` 首行由
-`prompt_templates.parse_poc_unreachable_note` 解析后，作为**"待裁决的主张"**注入审计提示词
+`prompts.templates.parse_poc_unreachable_note` 解析后，作为**"待裁决的主张"**注入审计提示词
 （只在该 POC 自己的第 1 轮生效，精化后的 POC 另行判定）。它**不能**单独定案：
 审计器必须自己复现该理由才可判 FP，措辞里明写"主张而未复现的理由不是 FP 的依据、更不是 `triggered` 的依据"。
 （历史：这条出口此前**没有消费者**——生成器明知不可达也必须假装可达。）
@@ -599,7 +599,7 @@ makes the whole combination infeasible before POC generation.
 
 `tools/` 下的四个脚本（原在 `output/`）。三个确定性工具是**从 `run_path_selection` 的命名空间**
 导入 `_resolve_paths`/`parse_report`/`segment_path` 这些名字的（实现搬进 `pipeline/` 后由脚本的兼容
-再导出提供，`tests/test_fp_analysis/test_pipeline_shim.py` 把这份别名表钉成契约）——**别把那段再导出
+再导出提供，`tests/test_analysis/test_pipeline_shim.py` 把这份别名表钉成契约）——**别把那段再导出
 当死代码删掉**，仓库内部没有别的地方 import 它，删了只有这三个工具会静默失败：
 
 | 脚本 | 用途 |

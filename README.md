@@ -95,18 +95,16 @@ src/
   │   ├── errors.py
   │   └── *_provider.py
   ├── report_frontend/         # HTML/SARIF adapters, canonical model, source resolution
-  ├── fp_analysis/             # Analysis engine
-  │   ├── pdg_*.py  slicer.py  slice_mask.py        # PDG/SDG and slicing
-  │   ├── cfg_*.py  condition_extractor.py          # CFG parsing and branch extraction
-  │   ├── conflict_*.py  constraint_*.py            # Conflict and constraint checks
-  │   ├── path_space.py  branch_relevance.py        # Path-space collection and reduction
-  │   ├── cause_invariance.py  structural_pruning.py
-  │   ├── report_consistency.py                     # Stage 6a
-  │   ├── entry_state.py                            # Stage 6b
-  │   ├── domain_facts.py                           # Stage 7 facts
-  │   ├── simulation_verifier.py                    # Stage 10d simulated execution
-  │   ├── path_analyzer.py                          # LLM path selection and POC generation
-  │   └── llm_response.py  contracts.py             # Response parsing and narrow interfaces
+  ├── common/                     # Shared conditions, symbols, literals, protocols
+  ├── report/                     # Report-side models, bridge, source context
+  ├── graph/                      # CFG and PDG/SDG subpackages
+  ├── path/                       # Seeds, semantics, relevance, path space
+  ├── validation/                 # Deterministic contradiction and pruning gates
+  ├── constraints/                # Report constraints and project-wide mining
+  ├── semantic/                   # Typed semantic IR, extraction, proving, LLM adjudication
+  ├── poc/                        # Simulation and POC verification
+  ├── prompts/                    # Prompt templates
+  ├── services/                   # Analyzer and analysis-service orchestration
   ├── pipeline/                # Application layer: stage orchestration and CLI semantics
   │   ├── runner.py                             # process_report calls the ten stages
   │   ├── exploration.py                        # Attempt loop and post-loop aggregation
@@ -165,7 +163,7 @@ python3 -m pip install -e ".[dev]"
 python3 -m pytest tests/ -q
 
 # 2) 单个测试文件 / 单个用例
-python3 -m pytest tests/test_fp_analysis/test_conflict_checker.py
+python3 -m pytest tests/test_analysis/test_conflict_checker.py
 python3 -m pytest tests/test_factory.py::TestProviderFactory::test_create_gpt_provider
 
 # 3) 端到端跑一份报告（会调 LLM）

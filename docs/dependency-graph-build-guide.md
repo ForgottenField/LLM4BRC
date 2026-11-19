@@ -28,7 +28,7 @@
 | 产物 | 位置 | 由谁消费 | 内容 |
 |---|---|---|---|
 | **`pdg_<project>.json`** | 仓库根 | `load_sdg`（`pipeline/project_paths.py`）→ 切片 / 分支提取 / 函数归因 | 每个函数的程序依赖图（节点带 `source_line`/`block_id`/`kind`，边有 `control_dep_edges`/`def_use_edges`） |
-| **`cfg_cache/<project>/*.json`** | `cfg_cache/<project>/` | `CFGCacheSet`（`fp_analysis/cfg_cache_set.py`）→ 分段后按路径文件**按需加载并合并** | 每个**编译单元**的全 TU CFG（按 `md5(绝对源路径)` 命名） |
+| **`cfg_cache/<project>/*.json`** | `cfg_cache/<project>/` | `CFGCacheSet`（`graph/cfg/cache.py`）→ 分段后按路径文件**按需加载并合并** | 每个**编译单元**的全 TU CFG（按 `md5(绝对源路径)` 命名） |
 | **工程配置** | `cfg_parser.py` 的 `_CFG_PROJECT_CONFIGS` | 运行时 `build_cfg_command` | 每个项目的 include / define / force_include |
 
 顶层 `run_pipeline.py` **不会**在运行时自动构建 PDG 或 CFG cache：
@@ -39,7 +39,7 @@
 
 > CFG cache 是**按编译单元**存的，而 bug path 常跨文件：顶层加载策略是「先 bug 宿主
 > 文件的 cache，分段后按每个 segment 的 `function_file` 逐个 `ensure()` 合并」（见
-> `fp_analysis/cfg_cache_set.py`）。所以一个项目要覆盖其 bug 报告，需要把报告里出现的
+> `graph/cfg/cache.py`）。所以一个项目要覆盖其 bug 报告，需要把报告里出现的
 > **所有** `.c/.cc/.cpp` 编译单元都预热，只建 bug 宿主那一个会让跨文件段退化成 linear
 > （这正是 `report-clone_index.cpp-operator=-2-1` 路径空间被算成 1 的原因之一）。
 > 合并时 `raw_dump` 会被丢弃（占 cache 体积 ~95%，全仓库无消费者）。
@@ -194,7 +194,7 @@ CFG cache **每文件 = 一个源文件的整 TU CFG**，文件名为 `cfg_cache
 
 ```python
 import sys; sys.path.insert(0, "src")
-from fp_analysis import cfg_feasibility as CF
+from graph.cfg import feasibility as CF
 
 SRC = "/home/yanghengqin/csa_reports/project/faiss"
 for rel in ["faiss/impl/index_read.cpp", "..."]:          # 见 4.1 的并集
@@ -238,7 +238,7 @@ protobuf 全套缓存因此从 **30.8 GB 降到 35 MB**；faiss/folly 的既有�
 
 运行时 CFG dump 与验证阶段的 POC 编译各自维护一份同名配置，**漏一处就会有一侧失败**：
 
-1. `src/fp_analysis/cfg_parser.py` → `_CFG_PROJECT_CONFIGS`：
+1. `src/graph/cfg/parser.py` → `_CFG_PROJECT_CONFIGS`：
    ```python
    "faiss": {
        "include_paths": [".", "/usr/lib/gcc/x86_64-linux-gnu/10/include"],  # "." 相对 project_root 解析到 -I<root>
@@ -246,7 +246,7 @@ protobuf 全套缓存因此从 **30.8 GB 降到 35 MB**；faiss/folly 的既有�
        "force_includes": [],
    },
    ```
-2. `src/fp_analysis/cfg_parser.py` → `_CFG_PROJECT_CONFIGS`：同样加 faiss 键。
+2. `src/graph/cfg/parser.py` → `_CFG_PROJECT_CONFIGS`：同样加 faiss 键。
 
 `build_cfg_command` 对 `include_paths` 会先尝试 `Path(source_root)/rel_inc` 是否存在再拼 `-I`，所以应指向能解析 `#include "faiss/..."` 的根目录。
 

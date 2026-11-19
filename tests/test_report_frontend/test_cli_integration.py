@@ -33,7 +33,7 @@ import run_pipeline as rps  # noqa: E402
 from pipeline import runner as pipeline_runner
 
 from report_frontend import ReportRef  # noqa: E402
-from fp_analysis.pdg_models import FunctionPDG, PDGNode, SDG  # noqa: E402
+from graph.pdg.models import FunctionPDG, PDGNode, SDG  # noqa: E402
 
 
 @pytest.fixture
@@ -300,7 +300,7 @@ class TestPdgVersionGuard:
 
     def test_a_stale_artifact_is_refused(self, tmp_path: Path,
                                          sarif_path: Path) -> None:
-        from fp_analysis.pdg_models import PDG_ARTIFACT_VERSION
+        from graph.pdg.models import PDG_ARTIFACT_VERSION
 
         with pytest.raises(ValueError) as exc:
             self._resolve(
@@ -313,7 +313,7 @@ class TestPdgVersionGuard:
 
     def test_the_current_version_passes(self, tmp_path: Path,
                                         sarif_path: Path) -> None:
-        from fp_analysis.pdg_models import PDG_ARTIFACT_VERSION
+        from graph.pdg.models import PDG_ARTIFACT_VERSION
 
         ref, _, pdg_path, _ = self._resolve(
             tmp_path, sarif_path,
@@ -369,7 +369,7 @@ class TestEntryFunctionInference:
 
     @staticmethod
     def _parsed(function: str, file: str, line: int):
-        from fp_analysis.models import ParsedReport, ReportMetadata
+        from report.models import ParsedReport, ReportMetadata
 
         return ParsedReport(
             metadata=ReportMetadata(

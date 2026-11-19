@@ -33,26 +33,26 @@ from pathlib import Path
 from llm_client.base import LLMConfig
 from llm_client.config import provider_spec
 from llm_client.credentials import load_api_key
-from fp_analysis.branch_relevance import (
+from path.relevance import (
     classify_branch_relevance,
     reduce_path_space,
 )
-from fp_analysis.cfg_cache_set import CFGCacheSet
-from fp_analysis.cfg_feasibility import resolve_source_file_for_cfg
-from fp_analysis.combination_enum import iter_combinations
-from fp_analysis.constraint_model import render_bundle
-from fp_analysis.domain_facts import extract_domain_facts, format_domain_facts
-from fp_analysis.entry_state import detect_fabricated_entry_state
-from fp_analysis.models import code_model_of
-from fp_analysis.path_analyzer import FPAnalyzer
-from fp_analysis.path_seed_extractor import build_dense_path_annotations
-from fp_analysis.path_space import (
+from graph.cfg.cache import CFGCacheSet
+from graph.cfg.feasibility import resolve_source_file_for_cfg
+from path.combinations import iter_combinations
+from constraints.report_bundle import render_bundle
+from semantic.domain_facts import extract_domain_facts, format_domain_facts
+from validation.entry_state import detect_fabricated_entry_state
+from report.models import code_model_of
+from services.path_analyzer import FPAnalyzer
+from path.seeds import build_dense_path_annotations
+from path.space import (
     _chosen_by_seg,
     annotate_ci_groups,
     collect_path_space,
     render_path_space_ascii,
 )
-from fp_analysis.report_consistency import detect_report_contradictions
+from validation.report_consistency import detect_report_contradictions
 
 from pipeline.artifacts import (
     _write_output,
@@ -379,6 +379,9 @@ def _build_analyzer(
         report_format=getattr(args, "report_format", None),
         sdg=sdg,
     )
+    analyzer._compile_commands = (
+        str(getattr(args, "compile_commands", "") or "")
+    )
     if lite_graph is not None and lite_graph.prompt_text:
         analyzer.set_lite_evidence(lite_graph.prompt_text)
     print(f"  FPAnalyzer ready (model={analyzer.model_name}) [{time.time()-t0:.1f}s]")
@@ -408,7 +411,9 @@ def _stage4_assumptions(analyzer, segments, parsed_report, source_root) -> Stage
     for var, val in cumulative_state.items():
         print(f"    📎 {var}: {val}")
     constraint_solution = getattr(
-        analyzer, "_global_constraint_solution", None,
+        analyzer,
+        "global_constraint_solution",
+        getattr(analyzer, "_global_constraint_solution", None),
     )
     if constraint_solution:
         print(
@@ -470,7 +475,7 @@ def _stage6_gate(args, report_ref, segments, parsed_report, source_root, entry_f
     # operand comes from an out-of-line function (faiss' `fourcc`): its two call
     # results are independent free symbols to the analyzer's solver, which is
     # why the report was emitted at all.
-    # `fp_analysis/report_consistency.py` documents the soundness guards (same
+    # `validation/report_consistency.py` documents the soundness guards (same
     # function+file, different lines, no intervening write, no call step
     # between the claims, unambiguous line pairing) — every one fails closed, so
     # a missed contradiction only degrades to the pipeline's usual behaviour.
@@ -1282,7 +1287,11 @@ def process_report(args, report_path) -> ResultDocument:
     extra_preconditions = _stage7_preamble(
         stage4.cumulative_state,
         constraint_solution=stage4.constraint_solution,
-        constraint_bundle=getattr(analyzer, "_global_constraint_bundle", None),
+        constraint_bundle=getattr(
+            analyzer,
+            "global_constraint_bundle",
+            getattr(analyzer, "_global_constraint_bundle", None),
+        ),
     )
     _stage7_supplement(analyzer, segments, stage1.parsed_report, project.sdg,
                        stage3.slice_mask, extra_preconditions, lite_graph)

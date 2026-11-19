@@ -1,6 +1,6 @@
 """The pipeline runner: the ten stages as one program.
 
-``fp_analysis/`` holds the *engine* — extractors, checkers, identifiers, models
+The analysis packages hold the engine — extractors, checkers, identifiers, models
 — one flat module per capability.  This subpackage holds the *application* that
 drives them: it knows the CLI's arguments, the console's output, the result
 JSON's shape and where the repository keeps ``pdg_<project>.json``,
@@ -43,7 +43,7 @@ root, outside ``src/``, so it is not importable under ``PYTHONPATH=src``.  The
 script imports *this*, and keeps a compatibility block of re-exports so the
 harness tools and the CLI tests that import from ``run_path_selection`` keep
 working (see the script's own comment, and
-``tests/test_fp_analysis/test_pipeline_shim.py``, which holds that block to the
+``tests/test_analysis/test_pipeline_shim.py``, which holds that block to the
 consumers' own source).
 
 The pipeline used to live entirely in that script, ``process_report`` alone

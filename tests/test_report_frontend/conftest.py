@@ -3,7 +3,7 @@
 Two kinds of input, on purpose:
 
 * the *real* CSA report that lives in the repository
-  (``tests/test_fp_analysis/fixtures/``) — the frontend's job is to be
+  (``tests/test_analysis/fixtures/``) — the frontend's job is to be
   indistinguishable from the parser it replaced, and only a real report says
   whether that holds;
 * a *synthetic* SARIF document, built here rather than checked in, because the
@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-FP_FIXTURES = REPO_ROOT / "tests" / "test_fp_analysis" / "fixtures"
+FP_FIXTURES = REPO_ROOT / "tests" / "test_analysis" / "fixtures"
 
 #: The CSA report the legacy parser tests use — real metadata, a real path.
 CSA_REPORT = FP_FIXTURES / "report-MemoryTest.cpp-Destroy-2-1.html"

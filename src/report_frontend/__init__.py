@@ -32,7 +32,7 @@ Usage::
     loaded.finding.steps[-1].kind   # StepKind.REPORT
     loaded.unresolved_files()       # [] — every path the report names resolved
 
-The pipeline consumes it through ``fp_analysis.report_bridge``, which renders
+The pipeline consumes it through ``report.bridge``, which renders
 the canonical finding back into the ``ParsedReport``/``BugPath`` the stages
 already speak; a SARIF document is addressed as ``<path>::<finding id>`` so one
 file of 62 findings becomes 62 work items (see :class:`ReportRef`).

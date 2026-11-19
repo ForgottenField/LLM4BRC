@@ -64,12 +64,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from fp_analysis import cfg_feasibility as CF  # noqa: E402
-from fp_analysis import cfg_parser as CP
-from fp_analysis.models import ParsedReport  # noqa: E402
-from fp_analysis.pdg_loader import read_pdg_artifact_version  # noqa: E402
-from fp_analysis.pdg_models import PDG_ARTIFACT_VERSION  # noqa: E402
-from fp_analysis.report_bridge import to_parsed_report  # noqa: E402
+from graph.cfg import feasibility as CF  # noqa: E402
+from graph.cfg import parser as CP
+from report.models import ParsedReport  # noqa: E402
+from graph.pdg.loader import read_pdg_artifact_version  # noqa: E402
+from graph.pdg.models import PDG_ARTIFACT_VERSION  # noqa: E402
+from report.bridge import to_parsed_report  # noqa: E402
 from report_frontend import (  # noqa: E402
     ReportFrontend,
     ReportFrontendError,
@@ -632,7 +632,7 @@ def check_builder(log) -> bool:
     elif declared != PDG_ARTIFACT_VERSION:
         log(f"ERROR: version drift — {PDG_BUILDER_SRC.name} declares {declared!r}, "
             f"this code expects PDG_ARTIFACT_VERSION={PDG_ARTIFACT_VERSION!r}")
-        log("       update llm_client/fp_analysis/pdg_models.PDG_ARTIFACT_VERSION "
+        log("       update graph.pdg.models.PDG_ARTIFACT_VERSION "
             "in the same change")
         ok = False
 

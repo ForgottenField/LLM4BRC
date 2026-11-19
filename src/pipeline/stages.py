@@ -19,23 +19,23 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fp_analysis.cfg_branch_extractor import CFGBranchExtractor
-from fp_analysis.cfg_branch_models import Postcondition
-from fp_analysis.cfg_cache_set import CFGCacheSet, find_fn_key
-from fp_analysis.cfg_feasibility import segment_path as _segment_path
-from fp_analysis.condition_extractor import extract_condition_from_lines
-from fp_analysis.conflict_checker import ConflictChecker
-from fp_analysis.models import code_model_of
-from fp_analysis.path_seed_extractor import (
+from graph.cfg.branch_extractor import CFGBranchExtractor
+from graph.cfg.branch_models import Postcondition
+from graph.cfg.cache import CFGCacheSet, find_fn_key
+from graph.cfg.feasibility import segment_path as _segment_path
+from graph.cfg.conditions import extract_condition_from_lines
+from validation.conflicts import ConflictChecker
+from report.models import code_model_of
+from path.seeds import (
     build_caller_map,
     build_path_annotations,
     extract_seeds_from_bug_path,
 )
-from fp_analysis.pdg_models import SDG
-from fp_analysis.report_bridge import to_legacy
-from fp_analysis.slice_mask import SliceMask
-from fp_analysis.slicer import SlicerConfig, compute_slice_from_seeds
-from fp_analysis.structural_pruning import build_pruner_from_segments
+from graph.pdg.models import SDG
+from report.bridge import to_legacy
+from graph.pdg.slice_mask import SliceMask
+from graph.pdg.slicer import SlicerConfig, compute_slice_from_seeds
+from validation.structural_pruning import build_pruner_from_segments
 from report_frontend import ReportFrontend
 
 from pipeline.layout import get_logger
@@ -280,7 +280,7 @@ def run_branch_filter(
     bug_fn_name = parsed_report.metadata.function_name
     bug_fn_bounds: list[tuple[int, int]] = []
     if src_lines:
-        from fp_analysis.cfg_feasibility import _find_function_boundaries
+        from graph.cfg.feasibility import _find_function_boundaries
         for _n, _s, _e in _find_function_boundaries(Path(resolved_src), src_lines):
             if _n == bug_fn_name:
                 bug_fn_bounds.append((_s, _e))
