@@ -903,7 +903,7 @@ class CFGBranchExtractor:
             resolved_expr=resolved_expr,
             call_depth=depth,
             parent_call_site=parent_call,
-            # Both sides are "relevant" — the ConflictChecker will decide
+            # Both sides are "relevant" — later classification will decide
             blocks_taken=block.successors or [],
             blocks_not_taken=[],
         )
@@ -2152,7 +2152,7 @@ class CFGBranchExtractor:
 
         A ``"none"`` callee still yields a sentinel carrying ``callee_name``,
         the ``→ name()`` expression and the ``callee_…_L<line>`` id — the three
-        things ``shortest_path`` metrics, ``ReturnValueMapper``, the CSA
+        things ``shortest_path`` metrics, the CSA
         postcondition matcher, ``branch_relevance`` and ``path_space`` read.
         """
         name = callee_pdg.function_name

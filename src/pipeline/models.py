@@ -8,7 +8,7 @@ part that decides whether the split is safe:
 ``@dataclass(frozen=True)``
     For a stage's **outputs** — one immutable record per stage, named after the
     stage.  A frozen record cannot be quietly mutated by a later stage, which is
-    what makes "stage 5 ran with the state stage 4 produced" checkable by
+    what makes stage inputs and outputs checkable by
     reading a signature instead of tracing a local.
 
 ``@dataclass``
@@ -64,34 +64,44 @@ class AssembledProject:
     """Stage 1's assembly half: the CFG cache view and the SDG.
 
     ``cfg_cache`` is ``cache_set.as_dict()`` — the *live merged* mapping, not a
-    copy.  Stage 2 adds path files to the same :class:`CFGCacheSet` and stage 5
-    must see them, so any ``dict(cfg_cache)`` here would silently drop the
+    copy. Stage 2 adds path files to the same :class:`CFGCacheSet`, and later
+    consumers must see them, so any ``dict(cfg_cache)`` here would silently drop the
     on-demand caches the whole multi-TU design exists for.
+
+    ``function_catalog`` is the immutable-by-convention Stage 1 report lookup:
+    ordered event bindings point to function source, PDG nodes, graphs, and CFG
+    control sites. Stage 2 reads it without rescanning the SDG or graph set.
     """
 
     cache_set: object
     cfg_cache: dict
     sdg: object
     graph_backend: str = "exact"
+    function_catalog: object = None
+
+
+@dataclass(frozen=True)
+class Stage2Trace:
+    """Global anchored trace plus a temporary downstream compatibility view."""
+
+    trace: object
+    legacy_segments: list
+    elapsed_sec: float
 
 
 @dataclass(frozen=True)
 class Stage3Slice:
-    """The backward slice, plus the dense CSA branch decisions for stage 5."""
+    """Critical branches, their dependency closure, and compatibility slice."""
 
     file_index: dict
     slice_mask: object
     slice_result: object
-    path_annotations: dict
+    critical_analysis: object = None
 
 
 @dataclass(frozen=True)
-class Stage4Assumptions:
-    """The assumption-derived state (the only LLM call before the branch filter).
-
-    The two counts travel with the values because the result JSON reports them
-    as numbers and the console prints the values themselves.
-    """
+class Stage4ConstraintAnalysis:
+    """Global result of solving the trace-derived constraint sequence."""
 
     hard_constraints: list
     cumulative_state: dict
@@ -99,24 +109,22 @@ class Stage4Assumptions:
     num_hard_constraints: int
     num_state_bindings: int
     constraint_solution: object = None
+    constraint_representation: object = None
+    status: str = "unknown"
+    contradictions: list = field(default_factory=list)
+    derived_facts: list = field(default_factory=list)
+    missing_information: list = field(default_factory=list)
+    report_contradictions: list = field(default_factory=list)
+    entry_finding: object = None
 
 
 @dataclass(frozen=True)
-class Stage5Branches:
-    """The branch filter's per-segment results and its four totals.
+class Stage5SemanticRecovery:
+    """Semantic constraints recovered from the Stage 4 execution scope."""
 
-    The four totals are computed here (lines 262-265) but read in the result
-    JSON five stages later, so they travel with the results rather than being
-    recomputed at the other end — a second summation is a second definition of
-    "contradictory pruned".
-    """
-
-    results: list
-    insufficient_counts: dict
-    total_branches: int
-    total_consistent: int
-    total_contradictory: int
-    total_insufficient: int
+    recovery: object
+    prompt_text: str
+    elapsed_sec: float
 
 
 @dataclass(frozen=True)
@@ -231,3 +239,8 @@ class SelectionContext:
     entry_fn: str
     lite_graph: object
     total_start: float
+    trace_execution: object = None
+    critical_analysis: object = None
+    constraint_representation: object = None
+    constraint_status: str = "unknown"
+    semantic_constraints: object = None

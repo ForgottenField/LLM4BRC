@@ -123,9 +123,8 @@ class TestCodeFlow:
         assert "value originates here" in messages[0]
 
     def test_no_control_steps_are_invented(self, document) -> None:
-        # A SARIF flow carries no branch direction.  Emitting CONTROL steps
-        # would hand stage 6a/6b and the branch filter evidence the analyzer
-        # never gave.
+        # A SARIF flow carries no branch direction. Emitting CONTROL steps
+        # would give Stage 4 evidence the analyzer never produced.
         kinds = {s.kind for s in document.findings[0].steps}
         assert StepKind.CONTROL not in kinds
         assert StepKind.ASSUME not in kinds

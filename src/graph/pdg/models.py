@@ -32,14 +32,14 @@ from common.graph_types import CallSite
 #: Why this exists: ``pdg_protobuf.json`` sat at 1.0 for weeks while the source
 #: declared 1.2, so the protobuf corpus was analysed with a graph that lacked
 #: the macro-branch annotation and the postdominator-derived control
-#: dependencies — the stage-6 gate then compared condition texts the old
+#: dependencies — the Stage 4 gate then compared condition texts the old
 #: builder had attributed to macro bookkeeping nodes instead of the branch
 #: predicates.  A stale artifact parses fine; only its declared version says so.
 #:
 #: 1.3: node ``expression`` is stored in full (no 117-char cap).  The cap cut
 #: exactly the machine-generated texts — template instantiations, macro
 #: expansions — so conditions that differ beyond char 117 became byte-identical
-#: and stage 6 paired them.  Consumers that need shorter text must cap when they
+#: and Stage 4 paired them. Consumers that need shorter text must cap when they
 #: render, not when they store.
 PDG_ARTIFACT_VERSION = "1.3"
 
@@ -73,6 +73,14 @@ class PDGNode:
         callee: Qualified callee name (only when ``is_call`` is True).
         actual_params: Variable names passed as actual arguments (only when
             ``is_call`` is True). Positional order matches the call site.
+        uses: Every variable read by the statement.  This is richer than the
+            data-dependence edges, which only retain variables with a resolved
+            reaching definition; dependency analysis needs both.
+        callees: All callees represented by a statement.  A source line can
+            contain several calls, so ``callee`` remains the compatibility
+            primary while this field preserves the complete call set.
+        call_actual_params: Positional argument expressions for each entry in
+            ``callees``.
         call_site_id: Stable identity of the canonical call-site record. When
             a call graph is attached, ``call_site`` points at the same
             ``CallSite`` object indexed by that graph.
@@ -99,6 +107,9 @@ class PDGNode:
     is_call: bool = False
     callee: str = ""
     actual_params: list[str] = field(default_factory=list)
+    uses: list[str] = field(default_factory=list)
+    callees: list[str] = field(default_factory=list)
+    call_actual_params: list[list[str]] = field(default_factory=list)
     call_site_id: str = ""
     call_site: CallSite | None = field(
         default=None,

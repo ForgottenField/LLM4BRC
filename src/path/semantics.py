@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from report_frontend.code_model import shared_model
+
 _CALL_NAME_RE = re.compile(
     r"(?:→\s*|callee_[A-Za-z_][A-Za-z0-9_:]*?_)"
     r"(?P<name>[A-Za-z_~][A-Za-z0-9_:]*)\s*\(\)"
@@ -265,6 +267,8 @@ def _selected_bool_return(
             continue
         function = decision.function
         path = _resolve_path(decision.source_file, source_root)
+        if path is None:
+            continue
         if not function:
             for candidate_range in _function_ranges(path, callee):
                 if candidate_range[0] <= decision.source_line <= candidate_range[1]:
@@ -302,12 +306,11 @@ def _selected_bool_return(
     return None
 
 
-def _resolve_path(source_file: str, source_root: str | None) -> Path:
-    path = Path(source_file).expanduser()
-    if path.exists() or path.is_absolute() or not source_root:
-        return path
-    candidate = Path(source_root).expanduser() / path
-    return candidate if candidate.exists() else path
+def _resolve_path(source_file: str, source_root: str | None) -> Path | None:
+    """Resolve a selected source file strictly inside the project root."""
+    if not source_root:
+        return None
+    return shared_model(source_root).resolve_strong(source_file)
 
 
 def selected_call_return_violations(

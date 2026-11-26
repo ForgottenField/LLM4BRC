@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Callable
@@ -25,7 +26,7 @@ NodeFactory = Callable[..., GraphNode]
 
 _CONDITION_TYPES = {
     "if_statement", "while_statement", "do_statement", "for_statement",
-    "for_range_loop", "switch_statement",
+    "for_range_loop", "switch_statement", "conditional_expression",
 }
 _TERMINATORS = {
     "return_statement", "throw_statement", "co_return_statement",
@@ -70,11 +71,27 @@ class CFGBuilder:
         self._break_targets: list[int] = []
         self._continue_targets: list[int] = []
         self._predicates_by_block: dict[int, str] = {}
+        self._labels: dict[str, int] = {}
+        self._gotos: list[tuple[str, int]] = []
 
-    def build(self, body: SyntaxNode, entry_node: GraphNode) -> None:
+    def build(
+        self,
+        body: SyntaxNode,
+        entry_node: GraphNode,
+        *,
+        initializers: SyntaxNode | None = None,
+    ) -> None:
         self._blocks[0].node_ids.append(entry_node.node_id)
         self.graph.nodes.append(entry_node)
+        if initializers is not None:
+            for child in initializers.children:
+                if child.type == "field_initializer":
+                    self._statement(child, kind="initializer")
         self._visit(body)
+        for label, source_block in self._gotos:
+            target_block = self._labels.get(label)
+            if target_block is not None:
+                self._edge(source_block, target_block, "goto", label)
         if self._reachable:
             self._edge(self._current, 1, "fallthrough")
 
@@ -109,6 +126,11 @@ class CFGBuilder:
             handler(node)
             return
         if node.type in _TERMINATORS:
+            conditional = self._nested_conditional(node)
+            if conditional is not None:
+                self._conditional_statement(node, conditional)
+                self._terminate("return")
+                return
             self._statement(node)
             self._terminate("return")
             return
@@ -124,12 +146,15 @@ class CFGBuilder:
                 self._edge(self._current, self._continue_targets[-1], "continue")
             self._unreachable()
             return
-        if node.type in _STATEMENT_TYPES or node.type.endswith("_statement"):
+        if node.type == "goto_statement":
             self._statement(node)
+            label = _goto_label(node, self.text_of)
+            if label:
+                self._gotos.append((label, self._current))
+            self._unreachable()
             return
-        if node.type == "else_clause":
-            for child in node.children:
-                self._visit(child)
+        if node.type == "labeled_statement":
+            self._visit_labeled_statement(node)
             return
         if node.type == "try_statement":
             self._visit_try(node)
@@ -137,8 +162,15 @@ class CFGBuilder:
         if node.type == "case_statement":
             self._visit_case(node)
             return
-        if node.type == "labeled_statement":
-            for child in node.children[1:]:
+        if node.type in _STATEMENT_TYPES or node.type.endswith("_statement"):
+            conditional = self._nested_conditional(node)
+            if conditional is not None:
+                self._conditional_statement(node, conditional)
+                return
+            self._statement(node)
+            return
+        if node.type == "else_clause":
+            for child in node.children:
                 self._visit(child)
             return
         if node.type in {"preproc_ifdef", "preproc_if", "preproc_else", "preproc_elif"}:
@@ -158,7 +190,7 @@ class CFGBuilder:
             return
 
     def _visit_if_statement(self, node: SyntaxNode) -> None:
-        condition = _first_child(node, {"condition_clause"})
+        condition = _condition_node(node)
         consequence = _control_body(node, condition)
         alternative = _first_child(node, {"else_clause"})
         self._control(node, condition)
@@ -188,7 +220,7 @@ class CFGBuilder:
         self._reachable = join_reachable
 
     def _visit_while_statement(self, node: SyntaxNode) -> None:
-        condition = _first_child(node, {"condition_clause"})
+        condition = _condition_node(node)
         body = _control_body(node, condition)
         incoming_block = self._current
         condition_block = self._new_block("loop_condition")
@@ -213,7 +245,7 @@ class CFGBuilder:
         self._predicates_by_block[condition_block] = predicate
 
     def _visit_do_statement(self, node: SyntaxNode) -> None:
-        condition = _first_child(node, {"condition_clause"})
+        condition = _condition_node(node)
         body = _control_body(node, None)
         body_block = self._new_block("loop_body")
         condition_block = self._new_block("loop_condition")
@@ -359,7 +391,7 @@ class CFGBuilder:
         self._predicates_by_block[condition_block] = predicate
 
     def _visit_switch_statement(self, node: SyntaxNode) -> None:
-        condition = _first_child(node, {"condition_clause"})
+        condition = _condition_node(node)
         body = _control_body(node, condition)
         predicate = self._control(node, condition)
         dispatch_block = self._current
@@ -414,6 +446,69 @@ class CFGBuilder:
         self._reachable = True
         self._predicates_by_block[dispatch_block] = predicate
 
+    def _visit_conditional_expression(self, node: SyntaxNode) -> None:
+        self._conditional_statement(node, node)
+
+    def _conditional_statement(
+        self,
+        statement: SyntaxNode,
+        conditional: SyntaxNode,
+    ) -> None:
+        parts = _conditional_parts(conditional)
+        if parts is None:
+            self._statement(statement)
+            return
+        condition, consequence, alternative = parts
+        self._control(condition, None, statement=statement)
+        true_block = self._new_block("branch_true")
+        false_block = self._new_block("branch_false")
+        join_block = self._new_block("join")
+        self._edge(self._current, true_block, "true")
+        self._edge(self._current, false_block, "false")
+
+        statement_text = self.text_of(statement)
+        condition_text = self.text_of(conditional)
+        for block_id, operand in (
+            (true_block, consequence),
+            (false_block, alternative),
+        ):
+            self._current = block_id
+            self._reachable = True
+            branch_text = self.text_of(operand)
+            text = (
+                branch_text
+                if statement is conditional
+                else statement_text.replace(condition_text, branch_text, 1)
+            )
+            defines, _unused = split_def_use(statement, self.text_of)
+            graph_node = self.make_node(
+                operand,
+                "expression",
+                block_id,
+                text_override=text,
+                defines=defines,
+                uses=tuple(_expression_reads(operand, self.text_of)),
+            )
+            self.graph.nodes.append(graph_node)
+            self._append_node(block_id, graph_node)
+            self._edge(block_id, join_block, "join")
+        self._current = join_block
+        self._reachable = True
+
+    def _nested_conditional(
+        self,
+        node: SyntaxNode,
+    ) -> SyntaxNode | None:
+        stack = list(reversed(node.children))
+        while stack:
+            candidate = stack.pop()
+            if candidate.type == "conditional_expression":
+                return candidate
+            if candidate.type in {"lambda_expression", "function_definition"}:
+                continue
+            stack.extend(reversed(candidate.children))
+        return None
+
     def _visit_try(self, node: SyntaxNode) -> None:
         dispatch_block = self._ensure_current()
         body = _control_body(node, None)
@@ -443,11 +538,32 @@ class CFGBuilder:
         for child in node.children[1:]:
             self._visit(child)
 
-    def _statement(self, node: SyntaxNode) -> None:
+    def _visit_labeled_statement(self, node: SyntaxNode) -> None:
+        label = _label_name(node, self.text_of)
+        label_block = self._new_block("label")
+        if self._reachable:
+            self._edge(self._current, label_block, "fallthrough_to_label")
+        if label:
+            self._labels[label] = label_block
+        self._current = label_block
+        self._reachable = True
+        if label:
+            label_node = self.make_node(
+                node,
+                "label",
+                label_block,
+                text_override=f"{label}:",
+            )
+            self.graph.nodes.append(label_node)
+            self._append_node(label_block, label_node)
+        for child in node.children[1:]:
+            self._visit(child)
+
+    def _statement(self, node: SyntaxNode, *, kind: str = "statement") -> None:
         defines, uses = split_def_use(node, self.text_of)
         graph_node = self.make_node(
             node,
-            "statement",
+            kind,
             self._ensure_current(),
             defines=defines,
             uses=uses,
@@ -463,6 +579,7 @@ class CFGBuilder:
         text_override: str | None = None,
         defines: tuple[str, ...] | None = None,
         uses: tuple[str, ...] | None = None,
+        statement: SyntaxNode | None = None,
     ) -> str:
         source = condition or node
         if defines is None or uses is None:
@@ -472,7 +589,7 @@ class CFGBuilder:
             defines = inferred_defines if defines is None else defines
             uses = inferred_uses if uses is None else uses
         graph_node = self.make_node(
-            node,
+            source,
             "control",
             self._ensure_current(),
             text_override=(
@@ -482,6 +599,7 @@ class CFGBuilder:
             ),
             defines=defines,
             uses=uses,
+            statement_syntax=statement or node,
         )
         self.graph.nodes.append(graph_node)
         self._append_node(self._current, graph_node)
@@ -601,12 +719,77 @@ def build_cfg(
     entry_node: GraphNode,
     text_of,
     make_node: NodeFactory,
+    *,
+    initializers: SyntaxNode | None = None,
 ) -> None:
-    CFGBuilder(graph, text_of, make_node).build(body, entry_node)
+    CFGBuilder(graph, text_of, make_node).build(
+        body,
+        entry_node,
+        initializers=initializers,
+    )
 
 
 def _first_child(node: SyntaxNode, kinds: set[str]) -> SyntaxNode | None:
     return next((child for child in node.children if child.type in kinds), None)
+
+
+def _condition_node(node: SyntaxNode) -> SyntaxNode | None:
+    return next(
+        (
+            child for child in node.children
+            if child.type in {"condition_clause", "parenthesized_expression"}
+        ),
+        None,
+    )
+
+
+def _conditional_parts(
+    node: SyntaxNode,
+) -> tuple[SyntaxNode, SyntaxNode, SyntaxNode] | None:
+    named = [child for child in node.children if child.type != "?"]
+    if (
+        "?" not in {child.type for child in node.children}
+        and len(named) >= 3
+    ):
+        return named[0], named[1], named[2]
+    question = next(
+        (index for index, child in enumerate(node.children) if child.type == "?"),
+        None,
+    )
+    colon = next(
+        (
+            index for index, child in enumerate(node.children)
+            if child.type == ":" and question is not None and index > question
+        ),
+        None,
+    )
+    if question is None or colon is None:
+        return None
+    condition = next(
+        (child for child in node.children[:question] if child.type not in {"(", ")"}),
+        None,
+    )
+    consequence = next(
+        (child for child in node.children[question + 1:colon] if child.type != "?"),
+        None,
+    )
+    alternative = next(
+        (child for child in reversed(node.children[colon + 1:])),
+        None,
+    )
+    if condition is None or consequence is None or alternative is None:
+        return None
+    return condition, consequence, alternative
+
+
+def _goto_label(node: SyntaxNode, text_of) -> str:
+    match = re.search(r"\bgoto\s+([A-Za-z_]\w*)", text_of(node))
+    return match.group(1) if match else ""
+
+
+def _label_name(node: SyntaxNode, text_of) -> str:
+    match = re.match(r"\s*([A-Za-z_]\w*)\s*:", text_of(node))
+    return match.group(1) if match else ""
 
 
 def _control_body(
@@ -632,7 +815,7 @@ def _control_body(
 
 
 def _condition_text(node: SyntaxNode, text_of) -> str:
-    if node.type == "condition_clause" and node.children:
+    if node.type in {"condition_clause", "parenthesized_expression"} and node.children:
         body = node.children[0]
         while body.type == "parenthesized_expression" and len(body.children) == 1:
             body = body.children[0]

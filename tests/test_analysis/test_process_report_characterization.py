@@ -26,7 +26,7 @@ What is pinned instead is what the methods doc calls stable: the **key set** of
 the result JSON, the **exact** ``verdict_step`` suffix (those Chinese phrases are
 matched by ``tools/summarize_faiss_eval.py``, so they are an interface, not
 prose), the relative **order** of the console's section markers, and the
-side-channel that stage 7 writes on the analyzer.
+side-channel that Stage 5 writes on the analyzer.
 
 These tests are pure-deterministic on purpose: they make no LLM call and need no
 API key, so they run in milliseconds and can guard every step of a refactor.
@@ -51,6 +51,10 @@ from report.models import ParsedReport, ReportMetadata  # noqa: E402
 from graph.pdg.models import SDG  # noqa: E402
 from pipeline import exploration as pipeline_exploration  # noqa: E402
 from pipeline import runner as pipeline_runner
+from pipeline.stage4_solver import (  # noqa: E402
+    entry_state_finding_payload,
+    report_path_contradiction_payload,
+)
 from report_frontend import ReportRef  # noqa: E402
 
 
@@ -60,9 +64,9 @@ from report_frontend import ReportRef  # noqa: E402
 class _FakeCacheSet:
     """Stands in for ``CFGCacheSet``; ``as_dict()`` is a live alias, not a copy.
 
-    The real class returns ``self._merged``, and stage 2 relies on the writes it
-    makes being visible to stage 5 (H2).  Keeping one dict here is what makes
-    that visible if the refactor ever starts copying it.
+    The real class returns ``self._merged``, and Stage 2 relies on later
+    consumers seeing those writes. Keeping one dict here makes that visible if
+    the refactor ever starts copying it.
     """
 
     def __init__(self, project_name=None, source_root=None):
@@ -88,8 +92,8 @@ class _FakeCacheSet:
 class _FakeAnalyzer:
     """The three things the orchestration asks of ``FPAnalyzer`` before stage 9.
 
-    ``_domain_facts_text`` is *assigned*, never read, by ``process_report`` — it
-    is the side channel stage 7 writes and ``SimulationVerifier`` later reads
+    ``_semantic_constraints_text`` is assigned by Stage 5 and is later read by
+    ``SimulationVerifier``.
     (H4), so the last test asserts on it rather than letting a ``try/finally``
     refactor silently change when it is reset.
     """
@@ -100,8 +104,7 @@ class _FakeAnalyzer:
                  pdg_path="", report_format=None, sdg=None):
         self._model = model
         self.source_root = source_root
-        self._domain_facts_text = "<unset>"
-        self.semantic_reason: str | None = None
+        self._semantic_constraints_text = "<unset>"
         _FakeAnalyzer.last = self
 
     @property
@@ -109,11 +112,11 @@ class _FakeAnalyzer:
         return self._model
 
     @property
-    def domain_facts_text(self):
-        return self._domain_facts_text
+    def semantic_constraints_text(self):
+        return self._semantic_constraints_text
 
-    def set_domain_facts_text(self, text):
-        self._domain_facts_text = text
+    def set_semantic_constraints_text(self, text):
+        self._semantic_constraints_text = text
 
     @property
     def lite_evidence(self):
@@ -134,16 +137,8 @@ class _FakeAnalyzer:
     def _load_global_constraints(self, root, target_classes=None):
         return []
 
-    def check_assumptions_feasibility(self, segments=None, parsed=None,
-                                      global_constraints=None):
-        return ["assumed x != 0"], {"x": "1"}
-
-    def semantic_fp_reason(self, parsed):
-        return self.semantic_reason
-
-
 class _Contradiction:
-    """One ``ReportContradiction`` (stage 6a)."""
+    """One ``ReportContradiction`` consumed by Stage 4."""
 
     condition = "h == fourcc('rrot')"
     variables = ("h",)
@@ -163,7 +158,7 @@ class _Contradiction:
 
 
 class _EntryFinding:
-    """One ``EntryStateFinding`` (stage 6b)."""
+    """One ``EntryStateFinding`` consumed by Stage 4."""
 
     kind = "fabricated_entry_state"
     function = "SimpleAtob"
@@ -203,8 +198,6 @@ def run(monkeypatch, tmp_path: Path):
         *,
         contradictions=None,
         entry_finding=None,
-        semantic_reason=None,
-        domain_facts=None,
         constraint_solution=None,
         selections_result=None,
         verdict_result=None,
@@ -247,24 +240,70 @@ def run(monkeypatch, tmp_path: Path):
             SimpleNamespace(pdg_retained_nodes=set()),
             SimpleNamespace(truncated=False),
         ))
-        monkeypatch.setattr(pipeline_runner, "build_dense_path_annotations", lambda *a, **k: {})
-        monkeypatch.setattr(pipeline_runner, "run_branch_filter", lambda *a, **k: ([{
-            "num_branches": 0, "num_consistent": 0,
-            "num_contradictory": 0, "num_insufficient": 0,
-        }], {}))
         monkeypatch.setattr(pipeline_runner, "FPAnalyzer", _FakeAnalyzer)
+        stage4_payload = constraint_solution or {
+            "status": "unknown",
+            "contradictions": [],
+            "derived_facts": [],
+            "missing_information": [],
+            "reason": "",
+        }
+        stage4_report_contradictions = list(contradictions or [])
+        stage4_entry_finding = entry_finding
+        stage4_status = (
+            "unsat"
+            if stage4_report_contradictions or stage4_entry_finding is not None
+            else stage4_payload["status"]
+        )
+
+        class _FakeStage4Solver:
+            def __init__(self, *args, **kwargs):
+                del args, kwargs
+
+            @staticmethod
+            def solve(representation, *, project_constraints=""):
+                del representation, project_constraints
+                return SimpleNamespace(
+                    status=stage4_status,
+                    contradictions=list(
+                        stage4_payload.get("contradictions") or []
+                    ),
+                    derived_facts=list(
+                        stage4_payload.get("derived_facts") or []
+                    ),
+                    missing_information=list(
+                        stage4_payload.get("missing_information") or []
+                    ),
+                    report_contradictions=stage4_report_contradictions,
+                    entry_finding=stage4_entry_finding,
+                    to_dict=lambda: {
+                        **stage4_payload,
+                        "status": stage4_status,
+                        "report_contradictions": [
+                            report_path_contradiction_payload(item)
+                            for item in stage4_report_contradictions
+                        ],
+                        "entry_finding": (
+                            entry_state_finding_payload(
+                                stage4_entry_finding
+                            )
+                            if stage4_entry_finding is not None else None
+                        ),
+                    },
+                    bundle={},
+                )
+
+        monkeypatch.setattr(
+            pipeline_runner,
+            "Stage4ConstraintSolver",
+            _FakeStage4Solver,
+        )
         monkeypatch.setattr(
             _FakeAnalyzer,
             "_global_constraint_solution",
             constraint_solution,
             raising=False,
         )
-        monkeypatch.setattr(pipeline_runner, "detect_report_contradictions",
-                            lambda *a, **k: list(contradictions or []))
-        monkeypatch.setattr(pipeline_runner, "detect_fabricated_entry_state",
-                            lambda *a, **k: entry_finding)
-        monkeypatch.setattr(pipeline_runner, "extract_domain_facts",
-                            lambda *a, **k: list(domain_facts or []))
         monkeypatch.setattr(pipeline_runner, "classify_branch_relevance", lambda *a, **k: {
             "node_relevance": {},
             "stats": {"num_branch_nodes": 0, "num_relevant": 0, "num_irrelevant": 0,
@@ -297,14 +336,6 @@ def run(monkeypatch, tmp_path: Path):
             max_path_attempts=3, max_reports=None, batch_summary=None,
             api_key="test-key-not-used", api_key_file=None,
         )
-        if semantic_reason is not None:
-            analyzer_ctor = _FakeAnalyzer.__init__
-
-            def _ctor(self, *a, **k):
-                analyzer_ctor(self, *a, **k)
-                self.semantic_reason = semantic_reason
-            monkeypatch.setattr(_FakeAnalyzer, "__init__", _ctor)
-
         return pipeline_runner.process_report(args, ref)
 
     return _run, out_dir
@@ -320,15 +351,17 @@ def _written(out_dir: Path) -> dict:
 # ─── the four exits ──────────────────────────────────────────────────────────────
 
 
-class TestStage6Exit:
-    """The stage-6 gate returns before stage 7; both detectors share the exit."""
+class TestStage4Exit:
+    """Stage 4 returns a decisive FP result before Stage 5."""
 
     def test_report_self_contradiction(self, run) -> None:
         drive, out_dir = run
         output = drive(contradictions=[_Contradiction()])
 
         assert output["verdict"] == "FP"
-        assert output["verdict_step"] == "Step 6 确定性一致性闸门（同一条件同路径反向）"
+        assert output["verdict_step"] == (
+            "Step 4 Constraint sequence solve（报告路径同一条件反向）"
+        )
         assert output["report_self_contradiction"]["decisive_fp"] is True
         assert output["report_self_contradiction"]["first"]["line"] == 507
         assert output["report_self_contradiction"]["second"]["direction"] is False
@@ -347,7 +380,10 @@ class TestStage6Exit:
         output = drive(entry_finding=_EntryFinding())
 
         assert output["verdict"] == "FP"
-        assert output["verdict_step"] == "Step 6 确定性一致性闸门（入口状态制造：穿过必然终止的检查）"
+        assert output["verdict_step"] == (
+            "Step 4 Constraint sequence solve"
+            "（入口状态穿过必然终止的检查）"
+        )
         assert output["entry_state_fabrication"]["parameter"] == "out"
         assert output["entry_state_fabrication"]["guard_line"] == 109
         assert output["entry_state_fabrication"]["deref_line"] == 200
@@ -359,7 +395,9 @@ class TestStage6Exit:
         drive, _ = run
         output = drive(contradictions=[_Contradiction()], entry_finding=_EntryFinding())
 
-        assert output["verdict_step"] == "Step 6 确定性一致性闸门（同一条件同路径反向）"
+        assert output["verdict_step"] == (
+            "Step 4 Constraint sequence solve（报告路径同一条件反向）"
+        )
         steps = output["verdict_steps"]
         assert any(s.startswith("报告自相矛盾判定:") for s in steps)
         assert any(s.startswith("入口状态不可实现判定:") for s in steps)
@@ -368,6 +406,9 @@ class TestStage6Exit:
         drive, _ = run
         output = drive(constraint_solution={
             "status": "unsat",
+            "vote_counts": {"sat": 0, "unsat": 2, "unknown": 1},
+            "vote_consensus": "unsat-majority",
+            "vote_reason": "2/3 LLM votes found the report path infeasible.",
             "contradictions": [{
                 "subject": "thousandsSeparator",
                 "values": ["true", "false"],
@@ -380,30 +421,25 @@ class TestStage6Exit:
         })
 
         assert output["verdict"] == "FP"
-        assert output["verdict_step"] == "Step 6 确定性一致性闸门（全局数据约束不可满足）"
+        assert output["verdict_step"] == (
+            "Step 4 Constraint sequence solve（全局数据约束不可满足）"
+        )
         assert output["global_constraint_solve"]["decisive_fp"] is True
+        assert output["verdict_reason"] == (
+            "2/3 LLM votes found the report path infeasible."
+        )
         assert "path_space" not in output
 
 
-class TestStage7Exit:
-    def test_semantic_gate_suffix_and_shape(self, run) -> None:
+class TestStage5SemanticRecovery:
+    def test_recovery_is_recorded_before_enumeration(self, run) -> None:
         drive, _ = run
-        output = drive(semantic_reason="h ∈ S but every dispatch arm taken FALSE")
+        output = drive()
 
-        assert output["verdict"] == "FP"
-        assert output["verdict_step"] == "Step 7 语义有限域冲突（约束补全，枚举前判定）"
-        assert output["semantic_feasibility"] == {
-            "decisive_fp": True,
-            "reason": "h ∈ S but every dispatch arm taken FALSE",
-        }
-        assert output["verdict_reason"] == "h ∈ S but every dispatch arm taken FALSE"
-        assert "path_space" not in output  # stage 8 never ran
-
-    def test_no_semantic_reason_falls_through_to_enumeration(self, run) -> None:
-        drive, _ = run
-        output = drive(semantic_reason=None)
         assert "path_space" in output
         assert output["verdict"] == "UNKNOWN"
+        assert output["semantic_constraints"]["summary_count"] >= 1
+        assert output["semantic_constraints"]["constraint_count"] >= 0
 
 
 class TestFullRun:
@@ -424,7 +460,10 @@ class TestFullRun:
             "report", "report_file", "finding",
             "algorithm", "entry_function", "bug_type",
             "entry_closure",
-            "assumption_check", "branch_filter", "path_selection",
+            "trace_execution",
+            "critical_branches",
+            "semantic_constraints",
+            "constraint_analysis", "path_selection",
             "slice_relevance", "context_insensitive",
             "total_elapsed_sec", "verification_status", "verification_flipped_to_fp",
             "project", "verdict", "verdict_step", "verdict_reason", "verdict_steps",
@@ -445,8 +484,7 @@ class TestFullRun:
         assert output["verification_status"] == "NONE"
         assert output["verification_flipped_to_fp"] is False
         assert output["poc_attempts"] == []
-        assert output["assumption_check"]["num_hard_constraints"] == 1
-        assert output["branch_filter"]["num_segments"] == 1
+        assert output["constraint_analysis"]["num_hard_constraints"] == 0
         assert output["algorithm"] == "conflict-driven"
         assert output["project"] == "report-x" or output["project"]
 
@@ -519,17 +557,17 @@ class TestFullRun:
         assert output["path_selection"]["csa_contradiction_fp"] is True
         assert "CSA 报告路径自相矛盾" in output["verdict_step"]
 
-    def test_the_pre_enumeration_gates_leave_the_side_channel_empty(self, run) -> None:
-        # H4: stage 7 assigns `_domain_facts_text` *after* calling
-        # `extract_domain_facts`, inside the try.  With no facts it must be the
-        # empty string, not the `<unset>` the double starts with — a refactor
-        # that moved the assignment into a `finally`, or dropped it, shows here.
+    def test_stage5_leaves_the_semantic_side_channel_empty_without_facts(
+        self, run,
+    ) -> None:
+        # Stage 5 always assigns the side channel read by simulation, including
+        # the empty case.
         drive, _ = run
-        drive(domain_facts=[])
+        drive()
 
         analyzer = _FakeAnalyzer.last
-        assert analyzer is not None, "stage 4/7 never constructed the analyzer"
-        assert analyzer._domain_facts_text == ""
+        assert analyzer is not None, "Stage 5 never constructed the analyzer"
+        assert analyzer._semantic_constraints_text == ""
 
     def test_console_sections_print_in_order(self, run, capsys) -> None:
         drive, _ = run
@@ -546,7 +584,7 @@ class TestFullRun:
         ]
         positions = [out.index(m) for m in markers]
         assert positions == sorted(positions), f"console order broke: {positions}"
-        # …and the exit is an early one: nothing below stage 6 printed.
+        # …and the exit is an early one: no later stage printed.
         assert "POC VERIFICATION" not in out
         assert "FEASIBLE PATH SPACE" not in out
 

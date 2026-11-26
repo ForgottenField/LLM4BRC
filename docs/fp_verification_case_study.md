@@ -4,7 +4,7 @@
 > TP 翻转为 FP」这一代机制；该翻转已在后续设计中**移除**——模拟验证现在只产出
 > `VERIFIED/UNVERIFIED` 证据，`POC 路径不一致`只回灌重生成，**永不翻 FP**（见
 > `poc/simulation.py` 的模块文档与 [`docs/pipeline-stages.md`](pipeline-stages.md) §8）。
-> 两个案例「为什么是 FP」的源码推理依然成立；它们现在由阶段 6/7 的确定性/语义闸门或阶段 9 的
+> 两个案例「为什么是 FP」的源码推理依然成立；它们现在由 Stage 4/7 的确定性/语义检查或阶段 9 的
 > 路径空间推广得出。文中的 `verification_flipped_to_fp` 字段在结果 JSON 中已不存在。
 
 > 本文档完整记录两个真实案例 —— `MemoryTest` 与 `XlogTest`，说明它们为何本质是 **False Positive (FP)**，以及验证流程如何通过**多轮测试用例的模拟执行**最终将其成功判定为 FP。

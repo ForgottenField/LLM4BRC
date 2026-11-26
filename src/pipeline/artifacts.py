@@ -5,11 +5,9 @@ filesystem-safe key, the identifying fields every result JSON carries, where the
 JSON goes, and the ``code_model`` block that says what the report's index made
 the code model read.
 
-``_write_output`` exists because the write itself was three identical copies
-(the stage-6 exit, the stage-7 exit, the full-path exit) that had to stay
-identical by hand — the printed lines are part of the tool's output and a
-divergence between them would be invisible until someone read two logs side by
-side.
+``_write_output`` exists because the write itself was repeated across the early
+and full-path exits. The printed lines are part of the tool's output, so one
+writer keeps those exits consistent.
 """
 
 from __future__ import annotations
@@ -119,8 +117,7 @@ def _write_output(
 ) -> None:
     """Write a result JSON and print the two lines every exit prints.
 
-    The single writer for all three exits (stage 6, stage 7, full path): they
-    used to carry byte-identical copies of this trio, so the ordering
+    The single writer for the Stage 4 early exit and the full path. The ordering
     "``Full results saved to:`` then ``Total pipeline time:``" was an invariant
     maintained by hand.
     """

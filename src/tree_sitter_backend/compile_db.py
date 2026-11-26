@@ -7,10 +7,13 @@ import os
 import re
 import shlex
 import subprocess
+import time
 from bisect import bisect_right
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from tree_sitter_backend.preprocess_cache import get_preprocess_cache
 
 COMPILE_COMMANDS_NAME = "compile_commands.json"
 
@@ -54,6 +57,7 @@ class PreprocessedSource:
     source_map: SourceMap
     compiler: str
     language: str
+    dependencies: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -66,15 +70,27 @@ class CompileCommand:
 class CompileDatabase:
     """A small JSON compilation database with exact source-file lookup."""
 
-    def __init__(self, path: Path, commands: tuple[CompileCommand, ...]) -> None:
+    def __init__(
+        self,
+        path: Path,
+        commands: tuple[CompileCommand, ...],
+        *,
+        project_root: Path | None = None,
+    ) -> None:
         self.path = path
         self.commands = commands
+        self.project_root = (project_root or path.parent).resolve()
         self._by_file: dict[Path, CompileCommand] = {}
         for command in commands:
             self._by_file.setdefault(command.file, command)
 
     @classmethod
-    def load(cls, path: str | Path) -> CompileDatabase:
+    def load(
+        cls,
+        path: str | Path,
+        *,
+        project_root: str | Path | None = None,
+    ) -> CompileDatabase:
         db_path = Path(path).expanduser().resolve()
         if not db_path.is_file():
             raise CompileDatabaseError(
@@ -104,7 +120,14 @@ class CompileDatabase:
             raise CompileDatabaseError(
                 f"compile database {db_path} has no usable entries"
             )
-        return cls(db_path, tuple(commands))
+        return cls(
+            db_path,
+            tuple(commands),
+            project_root=(
+                Path(project_root).expanduser().resolve()
+                if project_root is not None else None
+            ),
+        )
 
     def command_for(self, source_file: str | Path) -> CompileCommand:
         requested = Path(source_file).expanduser().resolve()
@@ -117,6 +140,14 @@ class CompileDatabase:
             )
         return command
 
+    def preprocess_cache_key(self, source_file: str | Path) -> str:
+        """Return the dependency-sensitive preprocessing fingerprint, if cached."""
+        command = self.command_for(source_file)
+        invocation = _preprocess_invocation(command)
+        cache = get_preprocess_cache()
+        context = cache.prepare(command, invocation, self.project_root)
+        return cache.fingerprint(context) or ""
+
     def preprocess(
         self,
         source_file: str | Path,
@@ -126,6 +157,14 @@ class CompileDatabase:
     ) -> PreprocessedSource:
         command = self.command_for(source_file)
         invocation = _preprocess_invocation(command)
+        cache = get_preprocess_cache()
+        cache_context = cache.prepare(
+            command, invocation, self.project_root,
+        )
+        cached = cache.get(cache_context)
+        if cached is not None:
+            return cached
+        started = time.perf_counter()
         try:
             result = subprocess.run(
                 invocation,
@@ -157,20 +196,48 @@ class CompileDatabase:
                 f"{max_output_bytes} bytes"
             )
         text = result.stdout.decode("utf-8", errors="replace")
+        dependencies = _marker_dependencies(text, command.directory)
         source_map = build_source_map(text, command.directory)
         text, source_map = strip_line_markers(text, source_map)
-        return PreprocessedSource(
+        prepared = PreprocessedSource(
             source_file=command.file,
             text=text,
             source_map=source_map,
             compiler=Path(invocation[0]).name,
             language=_command_language(command),
+            dependencies=tuple(dict.fromkeys((command.file, *dependencies))),
         )
+        cache.put(
+            cache_context,
+            prepared,
+            elapsed_sec=time.perf_counter() - started,
+        )
+        return prepared
 
 
 def default_compile_commands(source_root: str | Path) -> Path:
     """Return the required project-local compile database path."""
     return Path(source_root).expanduser().resolve() / COMPILE_COMMANDS_NAME
+
+
+def _marker_dependencies(text: str, working_dir: Path) -> tuple[Path, ...]:
+    """Return every real file named by compiler line markers."""
+    marker = re.compile(r'^\s*#\s+\d+\s+"((?:\\.|[^"])*)"')
+    dependencies: list[Path] = []
+    seen: set[Path] = set()
+    for line in text.splitlines():
+        match = marker.match(line)
+        if not match:
+            continue
+        raw = _decode_marker_path(match.group(1))
+        if raw.startswith("<") and raw.endswith(">"):
+            continue
+        path = Path(_resolve_marker_path(raw, working_dir))
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
+        dependencies.append(path)
+    return tuple(dependencies)
 
 
 def build_source_map(text: str, working_dir: Path) -> SourceMap:
@@ -249,11 +316,15 @@ def _parse_entry(
         directory = (fallback_dir / directory).resolve()
     else:
         directory = directory.resolve()
+    directory = _relocate_database_path(directory, fallback_dir)
+    if not directory.is_dir():
+        directory = fallback_dir.resolve()
     file_path = Path(raw_file).expanduser()
     if not file_path.is_absolute():
         file_path = (directory / file_path).resolve()
     else:
         file_path = file_path.resolve()
+    file_path = _relocate_database_path(file_path, fallback_dir)
 
     arguments = entry.get("arguments")
     if arguments is None:
@@ -272,7 +343,88 @@ def _parse_entry(
         raise CompileDatabaseError(
             f"compile database entry {index} has invalid arguments"
         )
-    return CompileCommand(directory, file_path, tuple(arguments))
+    relocated = [
+        _relocate_command_argument(argument, fallback_dir)
+        for argument in arguments
+    ]
+    relocated.extend(_project_external_include_flags(fallback_dir, relocated))
+    return CompileCommand(directory, file_path, tuple(relocated))
+
+
+def _relocate_database_path(path: Path, project_root: Path) -> Path:
+    """Map an entry from the project's previous checkout to its current root.
+
+    Compilation databases commonly contain absolute paths from the machine that
+    produced them.  Moving the source tree must not silently invalidate an
+    otherwise correct database, so a missing path is matched by its longest
+    existing suffix under the database's own project root.  Paths that still
+    exist, including system headers, are never rewritten.
+    """
+    try:
+        if path.exists():
+            return path.resolve()
+    except OSError:
+        pass
+    if not path.is_absolute():
+        return path
+    parts = tuple(
+        part for part in path.parts
+        if part not in {"", "/", ".", ".."}
+    )
+    for index, part in enumerate(parts):
+        if part != project_root.name:
+            continue
+        candidate = project_root.joinpath(*parts[index + 1:])
+        try:
+            if candidate.exists():
+                return candidate.resolve()
+        except OSError:
+            continue
+    for index in range(len(parts)):
+        candidate = project_root.joinpath(*parts[index:])
+        try:
+            if candidate.exists():
+                return candidate.resolve()
+        except OSError:
+            continue
+    return path
+
+
+def _relocate_command_argument(argument: str, project_root: Path) -> str:
+    """Relocate path-valued command arguments after a project move."""
+    prefixes = (
+        "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros",
+        "-o", "-MF", "-MT", "-MQ", "-MJ",
+    )
+    for prefix in prefixes:
+        if argument.startswith(prefix) and len(argument) > len(prefix):
+            value = argument[len(prefix):]
+            if Path(value).is_absolute():
+                mapped = _relocate_database_path(Path(value), project_root)
+                return prefix + str(mapped)
+    if Path(argument).is_absolute():
+        return str(_relocate_database_path(Path(argument), project_root))
+    return argument
+
+
+def _project_external_include_flags(
+    project_root: Path,
+    arguments: list[str],
+) -> list[str]:
+    """Expose completed project-local dependencies to an older database."""
+    external = project_root / "_external" / "include"
+    candidates = (
+        external / "c++" / "9",
+        external / "x86_64-linux-gnu" / "c++" / "9",
+        external,
+    )
+    existing = set(arguments)
+    added: list[str] = []
+    for path in candidates:
+        if path.is_dir() and str(path) not in existing:
+            added.extend(("-isystem", str(path.resolve())))
+            existing.add(str(path))
+    return added
 
 
 def _preprocess_invocation(command: CompileCommand) -> list[str]:

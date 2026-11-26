@@ -55,7 +55,16 @@ def collect(results_dir: Path) -> list[dict]:
         d = json.loads(path.read_text())
         report = d.get("report") or path.name[len("path_selection_"):-len(".json")]
         ps = _ps(d)
-        bf = d.get("branch_filter") or {}
+        per_segment = (
+            (d.get("path_selection") or {}).get("path_space")
+            or d.get("path_space")
+            or {}
+        ).get("per_segment") or []
+        branch_count = sum(
+            int(item.get("num_branches", 0) or 0)
+            for item in per_segment
+            if isinstance(item, dict)
+        )
         attempts = ps.get("attempts_used")
         max_attempts = ps.get("max_path_attempts")
         rows.append({
@@ -63,8 +72,8 @@ def collect(results_dir: Path) -> list[dict]:
             "truth": GROUND_TRUTH.get(report, "?"),
             "verdict": d.get("verdict"),
             "step": d.get("verdict_step") or "",
-            "segments": bf.get("num_segments"),
-            "branches": bf.get("total_branches"),
+            "segments": len(per_segment) or None,
+            "branches": branch_count,
             "relevant": _rel(d).get("num_relevant"),
             "bound": ps.get("whole_path_bound"),
             "capped": ps.get("capped"),

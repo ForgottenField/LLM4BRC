@@ -42,8 +42,11 @@ from __future__ import annotations
 
 from .code_model import (
     CodeReference,
+    ReportContextCandidate,
     ResolvedFile,
     SourceCodeModel,
+    STRATEGY_CONTEXT,
+    STRATEGY_DEPENDENCY,
     clear_index_cache,
 )
 from .errors import (
@@ -83,6 +86,7 @@ __all__ = [
     "AnalyzerKind",
     "BugFinding",
     "CodeReference",
+    "ReportContextCandidate",
     "LoadedReport",
     "MissingReportMetadata",
     "ReportModel",
@@ -95,6 +99,8 @@ __all__ = [
     "ResolvedFile",
     "Severity",
     "SourceCodeModel",
+    "STRATEGY_CONTEXT",
+    "STRATEGY_DEPENDENCY",
     "SourceLocation",
     "StepKind",
     "TraceStep",

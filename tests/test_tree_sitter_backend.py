@@ -7,6 +7,10 @@ from types import SimpleNamespace
 
 from pipeline.lite_graph import build_lite_graph
 from tree_sitter_backend import CompileDatabase, TreeSitterBackend
+from tree_sitter_backend.backend import (
+    _is_language_cast,
+    _mask_explicit_template_declarations,
+)
 
 
 SOURCE = """\
@@ -113,6 +117,246 @@ def test_compile_database_selects_the_configured_preprocessor_branch(tmp_path) -
     assert index.preprocessor_mode == "configured"
     assert graph.start_line == 3
     assert not index.errors
+
+
+def test_mixed_origin_namespace_is_not_pruned(tmp_path) -> None:
+    (tmp_path / "mixed_namespace.h").write_text("namespace outer {\n")
+    source = tmp_path / "mixed.cpp"
+    source.write_text(
+        '#include "mixed_namespace.h"\n'
+        "int target(int value) { return value + 1; }\n"
+        "}\n"
+    )
+    database = _write_compile_db(tmp_path, source)
+
+    index = TreeSitterBackend().build_index(
+        [source], tmp_path, compile_commands=database,
+    )
+
+    assert any(
+        function.qualified_name == "outer::target"
+        for function in index.functions.values()
+    )
+    assert any(
+        graph.function == "outer::target"
+        for graph in index.graphs.values()
+    )
+
+
+def test_constructor_initializer_list_is_part_of_the_cfg(tmp_path) -> None:
+    source = tmp_path / "constructor.cpp"
+    source.write_text(
+        "static int make(int value) { return value + 1; }\n"
+        "struct Config {\n"
+        "  int first;\n"
+        "  int second;\n"
+        "  Config(int value) : first(make(value)), second{value} {}\n"
+        "};\n"
+    )
+    database = _write_compile_db(tmp_path, source)
+
+    index = TreeSitterBackend().build_index(
+        [source], tmp_path, compile_commands=database,
+    )
+
+    graph = next(
+        graph for graph in index.graphs.values()
+        if graph.function == "Config::Config"
+    )
+    initializers = [
+        node for node in graph.nodes if node.kind == "initializer"
+    ]
+    assert [node.line for node in initializers] == [5, 5]
+    assert initializers[0].defines == ("first",)
+    assert initializers[0].uses == ("value",)
+    assert initializers[1].defines == ("second",)
+    assert all(node.block_id == graph.entry_block for node in initializers)
+    assert any(
+        edge.source == next(
+            node.node_id for node in graph.nodes if node.kind == "entry"
+        )
+        and edge.target == initializers[0].node_id
+        and edge.variable == "value"
+        for edge in graph.edges
+        if edge.kind == "data"
+    )
+    assert any(
+        call.caller == "Config::Config"
+        and call.callee == "make"
+        and call.line == 5
+        for call in index.calls
+    )
+
+
+def test_raw_and_preprocessed_views_resolve_macro_functions(tmp_path) -> None:
+    source = tmp_path / "macro.cpp"
+    source.write_text(
+        "#define DECLARE_TEST(name) void name() { int value = 0; }\n"
+        "DECLARE_TEST(generated_test)\n",
+    )
+    database = _write_compile_db(tmp_path, source)
+
+    index = TreeSitterBackend().build_index(
+        [source], tmp_path, compile_commands=database,
+    )
+
+    resolution = index.resolve_function(str(source), 2, "generated_test")
+    assert resolution.status == "macro_match"
+    assert resolution.exact
+    assert resolution.function is not None
+    assert resolution.function.generated_by_macro is True
+    assert 2 in resolution.function.origin_lines
+    assert not index.raw_functions
+
+
+def test_wrapper_macro_argument_resolves_the_reported_test_name(tmp_path) -> None:
+    source = tmp_path / "wrapper.cpp"
+    source.write_text(
+        "#define WRAPPER(name) void generated_test() { int value = 0; }\n"
+        "WRAPPER(reported_test)\n",
+    )
+    database = _write_compile_db(tmp_path, source)
+
+    index = TreeSitterBackend().build_index(
+        [source], tmp_path, compile_commands=database,
+    )
+
+    resolution = index.resolve_function(str(source), 2, "reported_test")
+
+    assert resolution.status == "macro_match"
+    assert resolution.function is not None
+    assert resolution.function.name == "reported_test"
+    assert resolution.function.generated_by_macro is True
+    assert 2 in resolution.function.macro_origin_lines
+
+
+def test_raw_test_macro_function_uses_its_generated_case_name(tmp_path) -> None:
+    source = tmp_path / "test_case.cpp"
+    source.write_text(
+        "#define TEST_CASE(name)\n"
+        "TEST_CASE(actual_test) { int value = 0; }\n",
+    )
+    database = _write_compile_db(tmp_path, source)
+
+    index = TreeSitterBackend().build_index(
+        [source], tmp_path, compile_commands=database,
+    )
+
+    resolution = index.resolve_function(str(source), 2, "test_method")
+
+    assert resolution.status == "macro_match"
+    assert resolution.function is not None
+    assert resolution.function.name == "actual_test"
+    assert resolution.function.generated_by_macro is True
+
+
+def test_lambda_is_resolved_as_its_own_operator_context(tmp_path) -> None:
+    source = tmp_path / "lambda.cpp"
+    source.write_text(
+        "int outer() {\n"
+        "  auto fn = [](int value) { return value + 1; };\n"
+        "  return fn(1);\n"
+        "}\n",
+    )
+    database = _write_compile_db(tmp_path, source)
+
+    index = TreeSitterBackend().build_index(
+        [source], tmp_path, compile_commands=database,
+    )
+
+    resolution = index.resolve_function(str(source), 2, "operator()")
+
+    assert resolution.status == "lambda"
+    assert resolution.function is not None
+    assert resolution.function.is_lambda
+    assert resolution.function.name == "operator()"
+    assert "<lambda>" in resolution.function.qualified_name
+
+
+def test_implicit_assignment_uses_the_enclosing_type_context(tmp_path) -> None:
+    source = tmp_path / "implicit.cpp"
+    source.write_text(
+        "struct Config {\n"
+        "  int value;\n"
+        "};\n",
+    )
+    database = _write_compile_db(tmp_path, source)
+
+    index = TreeSitterBackend().build_index(
+        [source], tmp_path, compile_commands=database,
+    )
+
+    resolution = index.resolve_function(str(source), 2, "operator=")
+
+    assert resolution.status == "implicit"
+    assert resolution.exact
+    assert resolution.function is not None
+    assert resolution.function.qualified_name == "Config::operator="
+    assert resolution.function.is_implicit is True
+
+
+def test_raw_view_is_used_when_preprocessing_hides_a_definition(tmp_path) -> None:
+    source = tmp_path / "branches.cpp"
+    source.write_text(
+        "#ifdef ENABLED\n"
+        "int configured_branch() { return 1; }\n"
+        "#else\n"
+        "int raw_branch() { return 2; }\n"
+        "#endif\n",
+    )
+    database = _write_compile_db(tmp_path, source, "-DENABLED")
+
+    index = TreeSitterBackend().build_index(
+        [source], tmp_path, compile_commands=database,
+    )
+
+    assert any(fn.name == "configured_branch" for fn in index.functions.values())
+    assert any(fn.name == "raw_branch" for fn in index.raw_functions.values())
+    resolution = index.resolve_function(str(source), 4, "raw_branch")
+    assert resolution.status in {"exact", "name_only"}
+    assert resolution.function is not None
+    assert resolution.function.name == "raw_branch"
+
+
+def test_raw_view_does_not_build_cfg_when_configured_has_no_functions(
+    tmp_path,
+) -> None:
+    source = tmp_path / "configured_empty.cpp"
+    source.write_text(
+        "#ifdef ENABLED\n"
+        "int hidden(int value) { return value + 1; }\n"
+        "#endif\n"
+    )
+    database = _write_compile_db(tmp_path, source)
+
+    index = TreeSitterBackend().build_index(
+        [source], tmp_path, compile_commands=database,
+    )
+
+    assert not index.functions
+    assert not index.graphs
+    assert any(
+        function.name == "hidden"
+        for function in index.raw_functions.values()
+    )
+    assert "graph_fallback" not in index.files[str(source)]
+
+
+def test_explicit_template_declarations_are_masked(tmp_path) -> None:
+    text = (
+        "namespace std {\n"
+        "  extern template class basic_istream<char>;\n"
+        "  extern template istream& operator>>(istream&, char&);\n"
+        "}\n"
+        "int target() { return 1; }\n"
+    )
+
+    masked = _mask_explicit_template_declarations(text)
+
+    assert len(masked.encode()) == len(text.encode())
+    assert "extern template" not in masked
+    assert "int target()" in masked
+    assert masked.count("\n") == text.count("\n")
 
 
 def test_compile_database_accepts_standard_command_strings(tmp_path) -> None:
@@ -403,3 +647,70 @@ def test_pipeline_requires_an_entry_for_every_report_source(tmp_path) -> None:
 
     assert not evidence.available
     assert "no compile database entry" in evidence.error
+
+
+def test_collects_pure_virtual_method_declarations(tmp_path) -> None:
+    header = tmp_path / "scanner.h"
+    header.write_text(
+        "class Scanner {\n"
+        " public:\n"
+        "  virtual void set_query(const float* query) = 0;\n"
+        "};\n",
+    )
+
+    index = TreeSitterBackend().build_index([header], tmp_path)
+    declaration = next(
+        function
+        for function in index.functions.values()
+        if function.qualified_name == "Scanner::set_query"
+    )
+
+    assert declaration.is_declaration
+    assert declaration.is_virtual
+    assert declaration.is_pure_virtual
+
+
+def test_filters_type_names_and_c_style_casts_from_call_refs(tmp_path) -> None:
+    source = tmp_path / "casts.cpp"
+    source.write_text(
+        "void target(void* value) {\n"
+        "  int first = (int)value;\n"
+        "  int second = (int)value;\n"
+        "}\n",
+    )
+
+    index = TreeSitterBackend().build_index([source], tmp_path)
+
+    assert all(
+        call.callee not in {"(int)", "size_t", "(UBool)"}
+        for call in index.calls
+    )
+    assert _is_language_cast("(u8)")
+    assert _is_language_cast("size_t")
+
+
+def test_member_write_reads_pointer_receiver(tmp_path) -> None:
+    source = tmp_path / "member_write.cpp"
+    source.write_text(
+        "struct Wrapper { int initialized; };\n"
+        "void target(Wrapper* wrapper) {\n"
+        "  wrapper->initialized = 0;\n"
+        "}\n",
+    )
+
+    index = TreeSitterBackend().build_index([source], tmp_path)
+    graph = next(
+        graph for graph in index.graphs.values()
+        if graph.function == "target"
+    )
+    write = next(
+        node for node in graph.nodes
+        if node.line == 3
+    )
+
+    assert "wrapper.initialized" in write.defines
+    assert "wrapper" in write.uses
+    assert any(
+        edge.kind == "data" and edge.variable == "wrapper"
+        for edge in graph.edges
+    )

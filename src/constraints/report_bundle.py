@@ -456,8 +456,7 @@ def _event_source(model, event: dict, bug_file: str):
     raw_file = event.get("file_path") or bug_file
     if not raw_file:
         return "", "", ""
-    resolved = model.resolve(str(raw_file))
-    local = resolved.local if resolved is not None else None
+    local = model.resolve_strong(str(raw_file))
     if local is None:
         return str(raw_file), "", ""
     lines = model.lines(local)

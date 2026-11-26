@@ -194,10 +194,11 @@ configured build, call graph, and repository evidence required for the warning.
 analysed, and `render_bundle` appends a compact semantic-closure section to the
 structured solver prompt.
 
-`GlobalConstraintService` owns bundle construction, deterministic conflict
-solving, optional LLM solving, and response validation.  `FPAnalyzer` now
-delegates to that service and exposes the resulting state through
-`global_constraint_bundle` / `global_constraint_solution`.
+`pipeline.stage4_solver` owns bundle construction, deterministic checks over
+the ordered execution constraint sequence, optional global LLM solving, and
+basis-ID response validation. `FPAnalyzer` exposes the resulting source bundle
+and solution through `global_constraint_bundle` /
+`global_constraint_solution`.
 
 The legacy constraint facts and effects are adapted into the typed semantic IR
 by `constraints/legacy_adapter.py`, keeping one canonical representation for

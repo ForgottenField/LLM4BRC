@@ -218,7 +218,7 @@ def extract_domain_facts(
     slice_mask,
     target_function_names: set[str],
     min_distinct: int = 2,
-    limit: int = _MAX_FACTS,
+    limit: int | None = _MAX_FACTS,
 ) -> list[DomainFact]:
     """Detect guard-pinned variables for the functions that own the reported bug path.
 
@@ -229,7 +229,7 @@ def extract_domain_facts(
     leaves = _iter_retained_leaves(sdg, slice_mask, target_function_names)
     facts = group_domain_facts(leaves, min_distinct=min_distinct)
     facts.sort(key=lambda f: (-len(f.folded), min(f.source_lines) if f.source_lines else 0))
-    return facts[:limit]
+    return facts if limit is None else facts[:limit]
 
 
 def format_domain_facts(facts: list[DomainFact]) -> str:
@@ -360,7 +360,7 @@ def iter_foldable_equalities(line: str):
 def domain_facts_from_lines(
     snippet_lines: dict[int, str],
     min_distinct: int = 2,
-    limit: int = _MAX_FACTS,
+    limit: int | None = _MAX_FACTS,
     function_name: str = "",
 ) -> list[DomainFact]:
     """Recover guard-pinned / finite-domain variables from report source text.
@@ -381,4 +381,4 @@ def domain_facts_from_lines(
             leaves.append((function_name or "", line_no, f"{var} {op} {rhs}"))
     facts = group_domain_facts(leaves, min_distinct=min_distinct)
     facts.sort(key=lambda f: (-len(f.folded), min(f.source_lines) if f.source_lines else 0))
-    return facts[:limit]
+    return facts if limit is None else facts[:limit]

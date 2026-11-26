@@ -81,7 +81,7 @@ class _StubAnalyzer:
     """FPAnalyzer surface used by ``SimulationVerifier``; parsing is the real one."""
 
     _project_name = ""
-    _domain_facts_text = ""
+    _semantic_constraints_text = ""
 
     def __init__(self, raw: str) -> None:
         self._raw = raw
@@ -100,8 +100,8 @@ class _StubAnalyzer:
         return self._project_name
 
     @property
-    def domain_facts_text(self):
-        return self._domain_facts_text
+    def semantic_constraints_text(self):
+        return self._semantic_constraints_text
 
     @property
     def lite_evidence(self):

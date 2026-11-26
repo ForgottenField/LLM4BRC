@@ -134,6 +134,10 @@ _POPUP_OPEN_RE = re.compile(
     r"(?:macro_popup|variable_popup)[^'\">]*?['\"]?[^>]*>",
     re.IGNORECASE,
 )
+_SPOILER_RE = re.compile(
+    r'<div[^>]*\bclass=["\']?spoiler["\']?[^>]*>(.*?)</div>',
+    re.DOTALL | re.IGNORECASE,
+)
 
 
 def _iter_code_cells(html: str):
@@ -388,6 +392,29 @@ class CsaHtmlAdapter(ReportAdapter):
             else:
                 meta[key] = val
         return meta
+
+    @staticmethod
+    def extract_compile_command(html: str) -> str:
+        """Return the analyzer's original compiler invocation, when recorded.
+
+        CSA renders the invocation in a spoiler block.  Newer reports start it
+        with ``clang -cc1``; older reports wrap the same command as
+        ``clang/13.0.0`` before the driver expands it.  The command is evidence
+        for the project-local compile database, so HTML tags and entities are
+        removed while the command text itself is kept intact.
+        """
+        for match in _SPOILER_RE.finditer(html):
+            command = CsaHtmlAdapter.clean_html_text(match.group(1))
+            if re.match(r"^(?:clang|gcc|g\+\+|clang\+\+)(?:[/\d.]+)?\s+", command):
+                return command
+
+        for raw_line in html.splitlines():
+            command = CsaHtmlAdapter.clean_html_text(raw_line)
+            if re.match(
+                r"^(?:clang|gcc|g\+\+|clang\+\+)(?:[/\d.]+)?\s+", command,
+            ):
+                return command
+        return ""
 
     @staticmethod
     def _source_root_hint(meta: dict[str, str | int]) -> str | None:

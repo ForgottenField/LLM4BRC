@@ -121,10 +121,13 @@ class ReportContextService:
                 candidate = src_dir / f"{class_name}{extension}"
                 if not candidate.exists():
                     continue
-                hit = model.resolve(str(candidate)) if model is not None else None
+                hit = (
+                    model.resolve_strong(str(candidate))
+                    if model is not None else None
+                )
                 lines = (
-                    model.lines(hit.local)
-                    if model is not None and hit.local is not None
+                    model.lines(hit)
+                    if model is not None and hit is not None
                     else None
                 )
                 if lines is None:

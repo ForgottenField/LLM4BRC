@@ -1136,7 +1136,7 @@ static void writeJSON(llvm::raw_ostream &OS,
   //      machine-generated names — template instantiations and macro
   //      expansions — so distinct conditions collapsed to one identical text:
   //      five different EXPECT_EQ lines recorded the same AssertHelper(...)
-  //      prefix, and the Stage-6 identity gate then reported a contradiction
+  //      prefix, and the Stage 4 identity gate then reported a contradiction
   //      that does not exist.  Measured cost of removal on protobuf:
   //      +1.8% artifact size, same functions/nodes/CD/DU edges (the cap was
   //      text-only), longest expression 2125 chars, p99 337.  Anything that

@@ -204,9 +204,10 @@ def resolve_source(raw: str, root: Path) -> Path | None:
     The ladder itself lives in the report frontend (``SourceCodeModel``), which
     is also what ``run_path_selection`` and the pipeline's stage 1 use — one
     resolver, so a path spelled the same way cannot resolve one way here and
-    another way there.  Order matters and the model's is: the path as given, a
-    known build root stripped, relative-to-root, longest suffix, and only then
-    the basename — which is a last resort because protobuf/abseil both define
+    another way there.  Order matters and the model's is: a direct path only
+    when it is already inside the project root, a known build root stripped,
+    relative-to-root, longest suffix, and only then a unique basename.
+    Ambiguous basenames are refused because protobuf/abseil both define
     same-named files (``numbers.cc``, ``time.cc``) in several directories.
     """
     return resolve_reported(raw, root).local
@@ -350,6 +351,10 @@ def _seeds_from_report(path: Path, root: Path,
         hit = resolve_reported(raw, root)
         if hit.resolved:
             rs.event_files.add(hit.local)
+        elif hit.is_ambiguous:
+            # A crossed file is not the analysis host.  Ambiguity there can
+            # widen the build safely by including every positional candidate.
+            rs.event_files.update(hit.candidates)
         elif raw:
             rs.problems.append(f"unresolved event file: {raw}")
         desc = evt.get("description") or ""
@@ -357,18 +362,18 @@ def _seeds_from_report(path: Path, root: Path,
     host = resolve_reported(rs.bug_file, root)
     rs.local_file = host.local
     if rs.local_file is None:
-        if rs.bug_file:
+        if host.is_ambiguous:
+            matches = ", ".join(
+                str(p.relative_to(root)) for p in host.candidates[:4]
+            )
+            rs.problems.append(
+                f"bug file {Path(rs.bug_file).name!r} matches "
+                f"{len(host.candidates)} files by basename ({matches}"
+                f"{', …' if len(host.candidates) > 4 else ''}) — cannot tell "
+                f"which TU the report ran on"
+            )
+        elif rs.bug_file:
             rs.problems.append(f"unresolved bug file: {rs.bug_file}")
-    elif host.is_ambiguous:
-        # Every file sharing the name, not just the ones passed over: the
-        # operator has to see which TU the resolver *would* have used as well.
-        matches = ", ".join(str(p.relative_to(root)) for p in host.candidates[:4])
-        rs.problems.append(
-            f"bug file {Path(rs.bug_file).name!r} matches "
-            f"{len(host.candidates)} files by basename ({matches}"
-            f"{', …' if len(host.candidates) > 4 else ''}) — cannot tell which "
-            f"TU the report ran on"
-        )
     else:
         candidates = [rs.local_file, *sorted(rs.event_files)]
         _f, ratio, offset, probe = verify_corpus_alignment(
@@ -476,7 +481,7 @@ def close_over_callees(tus: set[Path], callees: set[str], root: Path,
     """Add the TUs that *define* callees the reports name but no seed TU covers.
 
     A callee defined in another TU (``time.cc`` called from ``time_test.cc``) has
-    no PDG unless its own TU is built, and stage 5 expands exactly such callees.
+    no PDG unless its own TU is built, and Stage 3 expands exactly such callees.
 
     Conservative by construction: only real definitions (ctags), a stop-list for
     names defined everywhere, at most *per_name* files per callee and *max_tus*

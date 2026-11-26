@@ -252,7 +252,9 @@ def test_selected_call_must_match_the_callee_return_value(tmp_path):
         ],
     }]
 
-    violations = selected_call_return_violations(selections, [segment])
+    violations = selected_call_return_violations(
+        selections, [segment], source_root=str(tmp_path),
+    )
 
     assert len(violations) == 1
     assert violations[0]["callee"] == "tryAdvanceBuffer"
@@ -321,7 +323,9 @@ def test_selected_call_return_match_is_consistent(tmp_path):
         ],
     }]
 
-    assert selected_call_return_violations(selections, [segment]) == []
+    assert selected_call_return_violations(
+        selections, [segment], source_root=str(tmp_path),
+    ) == []
 
 
 def test_global_merge_rejects_call_return_conflict_before_llm(tmp_path):

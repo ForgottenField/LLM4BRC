@@ -323,6 +323,37 @@ class TestEmbeddedCodeText:
         assert model.has_embedded(loaded.finding.location.file)
         assert model.drift == []
 
+    def test_nested_basename_section_alias_does_not_mix_other_files(
+        self, tmp_path: Path,
+    ) -> None:
+        project = tmp_path / "project"
+        source_dir = project / "src"
+        source_dir.mkdir(parents=True)
+        header = source_dir / "header.h"
+        header.write_text(
+            "\n".join(["// header"] * 9 + ["int header_value = 1;"]) + "\n"
+        )
+        report = tmp_path / "report-nested-alias.html"
+        report.write_text(
+            "<!-- BUGTYPE test bug -->\n"
+            "<!-- BUGCATEGORY Logic error -->\n"
+            "<!-- BUGFILE /build/project/src/header.h -->\n"
+            "<!-- BUGLINE 10 -->\n"
+            "<!-- BUGCOLUMN 1 -->\n"
+            "<!-- BUGPATHLENGTH 0 -->\n"
+            + _listing((10, "int header_value = 1;"), file="header.h")
+            + _listing((10, "int foreign_value = 2;"),
+                       file="/build/project/src/other.cc")
+        )
+
+        loaded = ReportFrontend(source_root=project).load(ReportRef(report))
+        model = loaded.code
+        snippets = model.snippet(loaded.finding.location.file, 10, radius=0)
+
+        assert snippets == {10: "int header_value = 1;"}
+        assert model.has_embedded(loaded.finding.location.file)
+        assert model.drift == []
+
 
 # ---------------------------------------------------------------------------
 # Corpus invariants
@@ -358,7 +389,7 @@ def test_corpus_invariants(report: Path) -> None:
     # At most one origin, and it is flagged, not inferred from prose.
     assert sum(1 for e in events if e["is_error_start"]) <= 1
     # A calling event without a callee would silently break
-    # conflict_checker's ReturnValueMapper and branch_relevance._parse_callee.
+    # branch_relevance._parse_callee.
     for evt in events:
         if evt["is_calling_event"]:
             assert evt["called_function"], (report, evt)

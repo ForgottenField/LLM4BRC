@@ -57,7 +57,7 @@ def check_pdg_artifact_version(pdg_path: Path, project_name: str) -> None:
     which graph shape it is.  ``pdg_protobuf.json`` sat at 1.0 (binary dated
     8-21) while the source declared 1.2, so a whole protobuf evaluation ran on
     a graph without the macro-branch annotation and without the
-    postdominator-derived control dependencies; the deterministic stage-6 gate
+    postdominator-derived control dependencies; the deterministic Stage 4 gate
     then compared condition texts the old builder had attributed to macro
     bookkeeping nodes instead of the branch predicates, and turned three
     ground-truth TP reports into FP.
@@ -185,7 +185,14 @@ def resolve_paths(
         raise FileNotFoundError(f"Report not found: {report_path}")
     ref = ReportRef(report_path, ref.selector)
 
-    if args.project:
+    if args.source_root:
+        source_root = Path(args.source_root).resolve()
+        if not source_root.is_dir():
+            raise ValueError(
+                f"--source-root {args.source_root!r} resolved to {source_root}, "
+                f"which is not a directory."
+            )
+    elif args.project:
         # --project may be a full path to the source root, or a bare name
         # resolved under --projects-dir.
         proj = Path(args.project)
@@ -198,13 +205,6 @@ def resolve_paths(
                 f"--project {args.project!r} resolved to {source_root}, which is "
                 f"not a directory (a bare name is looked up under --projects-dir "
                 f"{args.projects_dir})."
-            )
-    elif args.source_root:
-        source_root = Path(args.source_root).resolve()
-        if not source_root.is_dir():
-            raise ValueError(
-                f"--source-root {args.source_root!r} resolved to {source_root}, "
-                f"which is not a directory."
             )
     else:
         source_root, tried = infer_source_root(args, ref)
@@ -279,7 +279,7 @@ def resolve_cfg_cache(source_root: Path, entry_fn_name: str) -> Path | None:
     Returns ``None`` when nothing matches — this used to fall back to the
     *largest* cache file, which silently handed the pipeline an unrelated
     translation unit's CFG, worse than no cache at all because the failure
-    surfaced deep inside the branch filter instead of at load time.
+    surfaced deep inside path analysis instead of at load time.
     """
     cache_dir = REPO_ROOT / "cfg_cache" / source_root.name
     if not cache_dir.is_dir():

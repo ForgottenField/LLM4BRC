@@ -130,8 +130,17 @@ class PathSelectionService:
 
         analyzer = self._analyzer
         parsed = analysis_result.parsed_report
-        constraints_str, _, _ = analyzer._format_constraints_for_prompt(
-            completed
+        constraints_str, preconditions_str, concretized_str = (
+            analyzer._format_constraints_for_prompt(
+                completed
+            )
+        )
+        constraints_str = (
+            f"{constraints_str}\n\n"
+            "## Stage 4 Preconditions\n"
+            f"{preconditions_str}\n\n"
+            "## Concretized Values\n"
+            f"{concretized_str}"
         )
         global_constraints = analyzer._load_global_constraints(
             analyzer._source_root or analysis_result.source_root,
@@ -208,8 +217,17 @@ class PathSelectionService:
             model=analyzer._model,
         )
 
-        constraints_str, _, _ = analyzer._format_constraints_for_prompt(
-            completed
+        constraints_str, preconditions_str, concretized_str = (
+            analyzer._format_constraints_for_prompt(
+                completed
+            )
+        )
+        constraints_str = (
+            f"{constraints_str}\n\n"
+            "## Stage 4 Preconditions\n"
+            f"{preconditions_str}\n\n"
+            "## Concretized Values\n"
+            f"{concretized_str}"
         )
         global_constraints = analyzer._load_global_constraints(
             analyzer._source_root or analysis_result.source_root,
@@ -366,26 +384,15 @@ class PathSelectionService:
         )
 
         del global_constraints
-        analyzer = self._analyzer
         selections: dict[int, dict] = {}
         cumulative_state: dict[str, str] = {}
+        if hard_constraints:
+            constraints_str += (
+                "\n\nDeterministic hard constraints from Stage 4:\n"
+                + "\n".join(f"  - {item}" for item in hard_constraints)
+            )
 
         for segment_index, segment in enumerate(segments):
-            if hard_constraints:
-                conflict = analyzer._check_constraint_conflict(
-                    segment,
-                    parsed,
-                    hard_constraints,
-                )
-                if conflict is not None:
-                    logger.info(
-                        "Seg %d - CONSTRAINT CONFLICT: %s "
-                        "-> no feasible path (FP).",
-                        segment_index,
-                        conflict,
-                    )
-                    return None
-
             if selections:
                 last_state = selections[segment_index - 1].get(
                     "established_state",

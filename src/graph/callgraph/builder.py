@@ -176,6 +176,7 @@ def ensure_callgraph(
     artifact_path: str | Path | None = None,
     source: str = "sdg-derived",
     closed_world: bool = False,
+    cache_context=None,
 ) -> CallGraph:
     """Attach a call graph to *sdg*, preferring a native artifact if available."""
 
@@ -183,6 +184,20 @@ def ensure_callgraph(
     if isinstance(existing, CallGraph):
         attach_call_sites(sdg, existing)
         return existing
+    if cache_context is not None:
+        from tree_sitter_backend.graph_cache import get_graph_cache
+
+        cached = get_graph_cache().get_callgraph(cache_context)
+        if cached is not None:
+            sdg.callgraph = cached
+            attach_call_sites(sdg, cached)
+            logger.info(
+                "Loaded cached call graph: %d functions, %d calls, %d unresolved",
+                len(cached.functions),
+                cached.metadata.get("call_count", 0),
+                len(cached.unresolved_calls),
+            )
+            return cached
     if artifact_path is not None and Path(artifact_path).is_file():
         try:
             graph = load_callgraph(artifact_path)
@@ -202,6 +217,10 @@ def ensure_callgraph(
     )
     sdg.callgraph = graph
     attach_call_sites(sdg, graph)
+    if cache_context is not None:
+        from tree_sitter_backend.graph_cache import get_graph_cache
+
+        get_graph_cache().put_callgraph(cache_context, graph)
     logger.info(
         "Derived call graph from SDG: %d functions, %d calls, %d unresolved",
         len(graph.functions),

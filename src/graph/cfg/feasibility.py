@@ -903,7 +903,7 @@ def resolve_source_file_for_cfg(
 
     A name-only match is a different claim from a positional one, and this
     result is handed to the CFG cache as authoritative.  ``None`` here means
-    "no CFG for the bug file", which stage 5 already tolerates (the segments'
+    "no CFG for the bug file", which downstream compatibility paths tolerate (the segments'
     own function files carry the branch trees); a *wrong* file would put another
     function's CFG under this report's bug file.
     """

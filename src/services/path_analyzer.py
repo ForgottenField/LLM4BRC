@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 from pathlib import Path
@@ -19,16 +18,12 @@ from report.models import (
     code_model_of,
 )
 from prompts.templates import (
-    SEMANTIC_FEASIBILITY_PROMPT,
-    SEMANTIC_FEASIBILITY_SYSTEM_PROMPT,
     ERROR_START_LEGEND_DEFAULT,
     ERROR_START_LEGEND_MEMORY_LEAK,
 )
 from report.source_context import SourceContextExtractor
 from services import (
-    AssumptionFeasibilityService,
     ConstraintCompletionService,
-    GlobalConstraintService,
     PathSelectionService,
     ReportContextService,
     SemanticAnalysisService,
@@ -40,18 +35,10 @@ from services.path_selection_service import (
 from graph.pdg.augment import augment_pdg_sdg
 from graph.pdg.loader import load_pdg
 from graph.pdg.models import SDG
-from semantic.domain_facts import (
-    domain_facts_from_lines,
-    format_domain_facts,
-    _is_macro_noise,
-)
 from semantic.entry_closure import (
     render_entry_closure as _render_entry_closure,
 )
-from common.conditions import (
-    constraints_conflict as _constraints_conflict,
-    merge_state as _merge_state,
-)
+from common.conditions import merge_state as _merge_state
 from path.selection_utils import (
     selected_candidate_index as _selected_candidate_index,
 )
@@ -74,13 +61,7 @@ from poc.generation import PocGenerationService
 from graph.pdg.slice_mask import SliceMask
 
 # CFG-based feasibility analysis
-from graph.cfg.feasibility import (
-    extract_assumptions_from_events,
-    register_function_index,
-)
-from graph.cfg.models import (
-    AssumptionFact,
-)
+from graph.cfg.feasibility import register_function_index
 
 # CFG branch filter integration (Step 3+4)
 from graph.cfg.branch_models import (
@@ -752,8 +733,8 @@ class FPAnalyzer:
         return self._project_name
 
     @property
-    def domain_facts_text(self) -> str:
-        return getattr(self, "_domain_facts_text", "")
+    def semantic_constraints_text(self) -> str:
+        return getattr(self, "_semantic_constraints_text", "")
 
     @property
     def lite_evidence(self) -> str:
@@ -763,8 +744,8 @@ class FPAnalyzer:
         if not self._project_name:
             self._project_name = project_name
 
-    def set_domain_facts_text(self, text: str) -> None:
-        self._domain_facts_text = text
+    def set_semantic_constraints_text(self, text: str) -> None:
+        self._semantic_constraints_text = text
 
     def set_lite_evidence(self, text: str) -> None:
         self._lite_evidence = text
@@ -1026,126 +1007,6 @@ class FPAnalyzer:
     # ------------------------------------------------------------------
 
     # ------------------------------------------------------------------
-    # Semantic finite-domain (range-variable) conflict check
-    # ------------------------------------------------------------------
-    def _semantic_range_conflict_check(self, parsed: ParsedReport) -> list[str]:
-        """Check the reported path as a whole for a range/finite-domain conflict.
-
-        CSA may report as "feasible" a path that forces a guard-pinned variable
-        (one compared against a small set of fixed constants, often produced by an
-        opaque constant factory such as ``fourcc``) to be simultaneously inside and
-        outside its pinned set — e.g. a null deref reached by taking every
-        pointer-assigning dispatch arm FALSE, while the enclosing region that gates
-        the deref is only entered when the variable equals one of those same tags.
-
-        The variable's recovered finite domain (see domain_facts) is injected as
-        semantic-completion evidence and the LLM is asked (SEMANTIC_FEASIBILITY)
-        whether the reported path constraints conflict on such a variable.  On
-        ``contradictory`` the report is FP; the conflict is returned so the caller's
-        existing FP short-circuit (before Step 4 path selection) fires.
-
-        Best effort and conservative: if no guard-pinned variable is recovered, or
-        the LLM is not decisive, no conflict is returned.
-        """
-        snippets = getattr(parsed, "source_snippets", None) or {}
-        if not snippets:
-            return []
-        bug_fn = getattr(parsed.metadata, "function_name", "") or ""
-        bug_line = int(getattr(parsed.metadata, "bug_line", 0) or 0)
-
-        # Clean control skeleton (drop READ1/READVECTOR macro-expanded noise).
-        clean = {
-            ln: txt
-            for ln, txt in snippets.items()
-            if not _is_macro_noise(txt)
-        }
-        if not clean:
-            return []
-        skeleton = "\n".join(f"{ln}: {clean[ln]}" for ln in sorted(clean))
-        facts_text = format_domain_facts(
-            domain_facts_from_lines(clean, function_name=bug_fn)
-        )
-        if not facts_text:
-            # No guard-pinned / finite-domain variable => nothing to conflict.
-            return []
-
-        # Reconstruct the reported control decisions over control lines only, so
-        # macro-internal READ loops (about `ret`, not the guard variable) are excluded.
-        clean_lines = set(clean)
-        events: list[str] = []
-        for evt in getattr(parsed, "path_events", []) or []:
-            if not evt.get("is_control_flow"):
-                continue
-            line = int(evt.get("line_number", 0) or 0)
-            if line <= 0 or line not in clean_lines:
-                continue
-            desc = evt.get("description", "") or ""
-            bc = evt.get("branch_condition")
-            if bc in (True, False):
-                events.append(f"L{line}: {'TRUE' if bc else 'FALSE'}")
-            elif "condition is true" in desc or "is true" in desc:
-                events.append(f"L{line}: TRUE (region entry)")
-        if not events:
-            # No usable control decision over the guard variable.
-            return []
-
-        # LLM prompt — scalars are .format()-substituted; skeleton + facts are
-        # appended RAW afterwards because C++ source contains '{' / '}'.
-        prompt = SEMANTIC_FEASIBILITY_PROMPT.format(
-            bug_type=getattr(parsed.metadata, "bug_type", "") or "",
-            bug_function=bug_fn or "(unknown)",
-            bug_location=getattr(parsed.metadata, "bug_file", "") or "",
-            bug_line=bug_line,
-            path_decisions="\n".join(events),
-        )
-        prompt += (
-            "\n\n### Bug-Function Control Source (report region)\n"
-            f"```cpp\n{skeleton}\n```\n"
-        )
-        prompt += (
-            "\n\n### Recovered Guard-Pinned Finite-Domain Facts (semantic completion)\n"
-            f"{facts_text}\n"
-        )
-        try:
-            raw = self._call_llm(SEMANTIC_FEASIBILITY_SYSTEM_PROMPT, prompt)
-            data = self._parse_json_response(raw, "semantic_feasibility")
-        except (RuntimeError, json.JSONDecodeError) as e:
-            logger.warning("Semantic feasibility LLM call failed: %s", e)
-            return []
-
-        determination = data.get("determination", "consistent")
-        logger.info(
-            "Semantic feasibility → %s (guard var: %s)",
-            determination,
-            data.get("guard_variable", "(unknown)"),
-        )
-        if determination == "contradictory":
-            reason = (
-                data.get("detected_contradiction")
-                or data.get("reasoning")
-                or "guard variable forced into contradictory memberships on the path"
-            )
-            return [
-                "Semantic finite-domain conflict: "
-                f"({data.get('guard_variable', 'guard var')}) {reason}"
-            ]
-        return []
-
-    def semantic_fp_reason(self, parsed: ParsedReport) -> str | None:
-        """Decisive pre-enumeration FP gate: reason string or None.
-
-        Runs :meth:`_semantic_range_conflict_check` on the reported path.  When the
-        reported path forces a guard-pinned / finite-domain variable into a
-        self-contradiction (admitted into a deref region only when ``h ∈ S``, yet
-        every pointer-assigning dispatch arm taken FALSE so the pointer stays null),
-        returns a human-readable FP explanation so the caller can short-circuit
-        BEFORE enumerating the (huge) path space.  Returns ``None`` otherwise
-        (no conflict, or the LLM was not decisive) — the pipeline proceeds normally.
-        """
-        conflicts = self._semantic_range_conflict_check(parsed)
-        return " ".join(conflicts) if conflicts else None
-
-    # ------------------------------------------------------------------
     # Step 4: Segment-by-Segment Feasible Path Selection
     # ------------------------------------------------------------------
 
@@ -1210,43 +1071,6 @@ class FPAnalyzer:
             blocked_candidates=blocked_candidates,
         )
 
-    # ------------------------------------------------------------------
-    # Assumption feasibility checking (between branch filter and path selection)
-    # ------------------------------------------------------------------
-
-    def check_assumptions_feasibility(
-        self,
-        segments: list,
-        parsed,
-        global_constraints: str = "",
-    ) -> tuple[list[str], dict[str, str]]:
-        """Check assumptions and derive hard constraints for path selection."""
-        return AssumptionFeasibilityService(self).check(
-            segments,
-            parsed,
-            global_constraints,
-        )
-
-    def check_global_constraints(self, parsed: ParsedReport) -> dict:
-        """Build and solve the report's complete data-constraint bundle."""
-        result = GlobalConstraintService(
-            source_root=self._source_root,
-            sdg_provider=lambda: self._sdg,
-            compile_commands=self._compile_commands,
-            llm_call=self._call_llm,
-            json_parser=self._parse_json_response,
-        ).analyze(parsed)
-        self._global_constraint_bundle = result.bundle
-        self._global_constraint_solution = result.solution
-        logger.info(
-            "Global constraints: %s (%d facts, %d source effects, %d contradiction(s))",
-            result.solution["status"],
-            len(result.bundle.facts),
-            len(result.bundle.effects),
-            len(result.solution["contradictions"]),
-        )
-        return result.solution
-
     @property
     def global_constraint_bundle(self):
         return self._global_constraint_bundle
@@ -1254,90 +1078,6 @@ class FPAnalyzer:
     @property
     def global_constraint_solution(self) -> dict | None:
         return self._global_constraint_solution
-
-    def _build_hard_constraints_from_assumptions(
-        self,
-        facts: list[AssumptionFact],
-        tier2_results: dict | None = None,
-    ) -> list[str]:
-        """Compatibility wrapper for the assumption-feasibility service."""
-        return AssumptionFeasibilityService(self).build_hard_constraints(
-            facts,
-            tier2_results,
-        )
-
-    def _check_constraint_conflict(
-        self,
-        segment,
-        parsed,
-        hard_constraints: list[str],
-    ) -> str | None:
-        """Check whether CSA assumptions in *segment* conflict with *hard_constraints*.
-
-        Returns a human-readable conflict description if a contradiction is
-        found, or ``None`` if all assumptions are compatible (or no assumptions
-        are extractable).
-
-        This is called from :meth:`_select_all_segments` **before** branch
-        candidate computation.  When a conflict is detected, the path selection
-        returns ``None`` (FP) — the conflict detection is *part of* path
-        selection, not a separate pre-filter.
-        """
-        if not hard_constraints:
-            return None
-        if parsed is None or not hasattr(parsed, "path_events"):
-            return None
-
-        facts = extract_assumptions_from_events(
-            parsed.path_events,
-            getattr(segment, "event_range", (0, 0)),
-            segment_index=getattr(segment, "segment_index", 0),
-        )
-        if not facts:
-            return None
-
-        for fact in facts:
-            for hc in hard_constraints:
-                if _constraints_conflict(fact, hc):
-                    return (
-                        f"Hard constraint '{hc}' contradicts CSA assumption "
-                        f"'{fact.variable} {fact.operator} {fact.value}' "
-                        f"at Event #{fact.event_number} L{fact.line_number}"
-                    )
-
-        return None
-
-    # ------------------------------------------------------------------
-    # Tier-1 + Tier-2 (unchanged internals)
-    # ------------------------------------------------------------------
-
-    def _layer1_rule_check(
-        self,
-        fact: AssumptionFact,
-        global_constraints: str,
-    ) -> str:
-        """Compatibility wrapper for the deterministic assumption check."""
-        return AssumptionFeasibilityService.layer1_rule_check(
-            fact,
-            global_constraints,
-        )
-
-    def _layer2_llm_check(
-        self,
-        uncertain_facts: list[AssumptionFact],
-        cumulative_state: str,
-        global_constraints: str,
-        segment,
-        parsed,
-    ) -> dict:
-        """Compatibility wrapper for the LLM assumption check."""
-        return AssumptionFeasibilityService(self).layer2_llm_check(
-            uncertain_facts,
-            cumulative_state,
-            global_constraints,
-            segment,
-            parsed,
-        )
 
     # ------------------------------------------------------------------
     # conflict-driven path selection

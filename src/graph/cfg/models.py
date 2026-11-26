@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from enum import Enum
-from pathlib import Path
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field
@@ -153,30 +152,13 @@ class BugReportPath(BaseModel):
         line_from = source.line_number if source else fn_start
 
         # Read the source file — through the report's code model when it has
-        # one.  ``self.bug_file`` has already been placed by that model, so the
-        # resolve below is normally the ``direct`` rung confirming it; the
-        # ``project/`` rglob it replaces was a second, tree-guessing ladder that
-        # guessed a *name* (and is inert in this checkout — there is no
-        # ``./project`` — but wrong wherever there is one).
-        bug_file = Path(self.bug_file)
+        # one.  Only a positional match inside that model's source root is
+        # accepted; a report path from another machine is never read directly.
         all_lines: list[str] = []
         if self.code_model is not None:
-            hit = self.code_model.resolve(self.bug_file)
-            if hit.local is not None:
-                bug_file = hit.local
-            all_lines = self.code_model.lines(bug_file)
-        else:
-            if not bug_file.exists():
-                local = Path("project")
-                for f in local.rglob(bug_file.name):
-                    bug_file = f
-                    break
-            try:
-                all_lines = bug_file.read_text(
-                    encoding="utf-8", errors="replace"
-                ).splitlines()
-            except OSError:
-                pass
+            bug_file = self.code_model.resolve_strong(self.bug_file)
+            if bug_file is not None:
+                all_lines = self.code_model.lines(bug_file)
         if not all_lines:
             return "(source not available)"
 
@@ -325,12 +307,12 @@ class SegmentInfo(BaseModel):
     postcondition: Optional["Postcondition"] = Field(
         default=None,
         description="Postcondition derived from the segment's boundary control event. "
-                    "Used by ConflictChecker for branch filtering.",
+                    "Used by branch-tree classification.",
     )
     cfg_branch_tree: Optional["CFGBranchTree"] = Field(
         default=None,
         description="CFG branch tree (Step 3 output) containing all extracted "
-                    "branch nodes with ConflictChecker verdict tags (Step 4).",
+                    "branch nodes with verdict tags.",
     )
 
     def format_postcondition(self) -> str:
@@ -351,21 +333,6 @@ class SegmentInfo(BaseModel):
 # Assumption checking — CSA symbolic-execution assumptions extracted from
 # event-type path events (NOT control events).
 # ---------------------------------------------------------------------------
-
-
-class AssumptionVerdict(str, Enum):
-    """Outcome of an assumption feasibility check.
-
-    ``FEASIBLE`` — the assumption can hold under real-world constraints.
-    ``INFEASIBLE`` — the assumption contradicts real-world constraints;
-    the CSA path is a false positive.
-    """
-
-    FEASIBLE = "feasible"
-    INFEASIBLE = "infeasible"
-
-    def __bool__(self) -> bool:
-        return self is AssumptionVerdict.FEASIBLE
 
 
 class AssumptionFact(BaseModel):
@@ -398,14 +365,3 @@ class AssumptionFact(BaseModel):
         default=False,
         description="Whether this assumption belongs to the Error Start chain",
     )
-    # Tier-1 result: set by _layer1_rule_check(); None until checked
-    layer1_result: Optional[str] = Field(
-        default=None,
-        description="Tier-1 rule check outcome: 'VIOLATED' | 'CONSISTENT' | 'UNCERTAIN'",
-    )
-
-    def is_feasible(self) -> bool:
-        """Return True unless Tier-1 has already proven this infeasible."""
-        if self.layer1_result == "VIOLATED":
-            return False
-        return True

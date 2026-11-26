@@ -5,11 +5,25 @@ from unittest.mock import MagicMock
 import pytest
 
 from llm_client.base import LLMConfig, LLMRequest
+from tree_sitter_backend import (
+    configure_graph_cache,
+    configure_preprocess_cache,
+)
 
 
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _disable_preprocess_cache_by_default():
+    """Keep unit tests from writing project caches into the repository."""
+    configure_preprocess_cache(enabled=False)
+    configure_graph_cache(enabled=False)
+    yield
+    configure_preprocess_cache(enabled=False)
+    configure_graph_cache(enabled=False)
 
 
 @pytest.fixture

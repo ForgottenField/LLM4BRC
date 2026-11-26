@@ -30,8 +30,8 @@ not a sequence of branch decisions.  There is no branch direction anywhere in
 a SARIF document, so:
 
 * a step is never classified ``CONTROL`` — the traces are data-flow steps, and
-  calling one a branch decision would hand stage 6a a direction it was never
-  told and stage 5 a condition it cannot check;
+  calling one a branch decision would give Stage 4 a direction it was never
+  told;
 * the first flow location is **not** relabelled ``ERROR_START``.  For a taint
   query it is the *source*, which is not the same claim; ``ERROR_START`` stays
   reserved for an analyzer that says the flagged value originates there.  A

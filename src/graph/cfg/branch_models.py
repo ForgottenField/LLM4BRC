@@ -157,7 +157,7 @@ class CFGBranchNode:
         blocks_taken: CFG block IDs on the taken side.
         blocks_not_taken: CFG block IDs on the non-taken side.
         children: Nested sub-branches.
-        tag: Verdict tag (set by ConflictChecker, ``None`` before checking).
+        tag: Verdict tag (``None`` before branch classification).
     """
 
     node_id: str
@@ -216,7 +216,7 @@ class CFGBranchTree:
     def update_stats(self) -> None:
         """Walk the entire tree and recount verdict statistics.
 
-        Call this after the :class:`ConflictChecker` has filled ``tag``
+        Call this after branch classification has filled ``tag``
         on every node.  Children are included in the counts.
         """
         total, con, ct, ins = _walk_branches(self.root_branches)

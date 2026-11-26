@@ -24,7 +24,7 @@ def _analysis():
 def _verifier_with_simulation(sim: SimulationResult) -> SimulationVerifier:
     analyzer = SimpleNamespace(
         project_name="folly",
-        domain_facts_text="",
+        semantic_constraints_text="",
         lite_evidence="",
     )
     verifier = SimulationVerifier(analyzer)

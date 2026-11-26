@@ -474,8 +474,8 @@ def _step_source_line(
         return None
     in_bug_file = (not file_path) or str(file_path) == bug_file
     if not in_bug_file and file_path and bug_file and model is not None:
-        a = model.resolve(str(file_path)).local
-        b = model.resolve(bug_file).local
+        a = model.resolve_strong(str(file_path))
+        b = model.resolve_strong(bug_file)
         in_bug_file = bool(a and b and a == b)
     if in_bug_file:
         code = snippets.get(n)
@@ -740,9 +740,9 @@ class SimulationVerifier:
             if line <= 0:
                 continue
             raw_file = event.get("file_path") or bug_file
-            local = model.resolve(str(raw_file)).local if raw_file else None
+            local = model.resolve_strong(str(raw_file)) if raw_file else None
             if local is None and bug_file:
-                local = model.resolve(str(bug_file)).local
+                local = model.resolve_strong(str(bug_file))
             if local is not None:
                 by_file.setdefault(Path(local), set()).add(line)
 
@@ -1023,16 +1023,19 @@ class SimulationVerifier:
         if _is_leak_type(info["bug_type"]):
             user_prompt += "\n\n" + MEMORY_LEAK_SIMULATION_RULES
 
-        # Guard-pinned / finite-domain supplement (semantic completion).  CSA treats some
-        # variables (e.g. a file header discriminator compared against an opaque constant
-        # factory) as able to take any value, when source pins them to a small fixed set.
-        # Surface that advisory domain fact to the auditor so it can judge reachability where
-        # CSA saw none.  Set by run_path_selection Step 5.5 on this same FPAnalyzer instance.
-        domain_text = self._analyzer.domain_facts_text if self._analyzer else ""
-        if domain_text:
-            user_prompt += "\n\n" + domain_text
-            logger.info("Simulation: appended %d guard-pinned domain-fact lines",
-                        domain_text.count("\n") + 1)
+        # Stage 5 semantic constraints include finite domains, numeric guards,
+        # nullability, and branch-induced state implications. They are recovered
+        # independently of the report's linear path constraints.
+        semantic_text = (
+            self._analyzer.semantic_constraints_text
+            if self._analyzer else ""
+        )
+        if semantic_text:
+            user_prompt += "\n\n" + semantic_text
+            logger.info(
+                "Simulation: appended %d semantic-constraint lines",
+                semantic_text.count("\n") + 1,
+            )
 
         lite_evidence = self._analyzer.lite_evidence if self._analyzer else ""
         if lite_evidence:

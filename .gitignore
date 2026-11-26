@@ -10,6 +10,7 @@ constraint_cache/
 # Run outputs: only tools/ is tracked, output/ is scratch
 output/
 results/
+cache/
 
 # C++ native tooling build products (sources + build.sh are tracked)
 build/

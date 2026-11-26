@@ -220,9 +220,11 @@ class TestSourceResolutionStrategy:
     def test_a_shared_basename_records_its_rivals(self, source_tree: Path) -> None:
         hit = bpd.resolve_reported("index_read.cpp", source_tree)
         assert hit.is_ambiguous
-        assert hit.local in {source_tree / "faiss/impl/index_read.cpp",
-                             source_tree / "faiss/invlists/index_read.cpp"}
-        assert hit.local not in hit.rivals
+        assert hit.local is None
+        assert {source_tree / "faiss/impl/index_read.cpp",
+                source_tree / "faiss/invlists/index_read.cpp"} <= set(
+                    hit.candidates
+                )
 
     def test_a_relative_path_is_a_strong_match(self, source_tree: Path) -> None:
         # The rung the tool used to lack: a SARIF/Cppcheck ``uri`` is relative to

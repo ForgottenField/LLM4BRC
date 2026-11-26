@@ -147,7 +147,7 @@ class StepKind(str, Enum):
 
 
 #: Step kinds that assert a constraint the report relies on.  CSA's path
-#: wording for these is ``Assuming …``; stages 4 and 6b scan exactly this set.
+#: wording for these is ``Assuming …``; Stage 4 scans exactly this set.
 CONSTRAINT_STEP_KINDS: frozenset[StepKind] = frozenset(
     {StepKind.ASSUME, StepKind.CONTROL}
 )

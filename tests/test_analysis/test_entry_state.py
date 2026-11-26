@@ -1,4 +1,4 @@
-"""Tests for the deterministic fabricated-entry-state check (stage 6).
+"""Tests for the deterministic Stage 4 fabricated-entry-state check.
 
 The check joins three independently-sourced facts:
 
@@ -153,6 +153,7 @@ class TestFires:
         path = _write_source(tmp_path, GOOD_SOURCE)
         parsed = _report()
         parsed.metadata = _metadata(path, bug_file=str(path))
+        parsed.code_model = SourceCodeModel(source_root=tmp_path)
         f = es.detect_fabricated_entry_state(parsed, None)
         assert f is not None
         assert f.call_sites is None

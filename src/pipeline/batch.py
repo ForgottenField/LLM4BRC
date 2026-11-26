@@ -104,7 +104,15 @@ def run_batch(args, reports) -> dict:
     """
     # Imported at the call boundary to keep the package facade acyclic:
     # ``pipeline.__init__`` re-exports both this module and the runner.
-    from pipeline.runner import process_report
+    pipeline_version = getattr(args, "pipeline_version", "legacy-stage8-10")
+    if pipeline_version == "stage1-7":
+        from pipeline.stage1_7 import process_report_stage1_7
+
+        process = process_report_stage1_7
+    else:
+        from pipeline.runner import process_report
+
+        process = process_report
 
     print(f"Processing {len(reports)} report(s)...\n")
 
@@ -114,7 +122,9 @@ def run_batch(args, reports) -> dict:
         print(f"\n{'#' * 70}\n# [{i}/{len(reports)}] {rp.key}\n{'#' * 70}")
         t_report = time.time()
         try:
-            out = process_report(args, rp)
+            out = process(args, rp)
+            llm_usage = out.get("llm_usage") or {}
+            monitoring = out.get("monitoring") or {}
             aggregate.append({
                 **report_fields(rp),
                 "project": out.get("project", ""),
@@ -128,6 +138,12 @@ def run_batch(args, reports) -> dict:
                 "bound": (out.get("context_insensitive", {}) or {}).get(
                     "collapsed_bound",
                     (out.get("path_space", {}) or {}).get("whole_path_bound", 0)),
+                "prompt_tokens": llm_usage.get("prompt_tokens", 0),
+                "completion_tokens": llm_usage.get("completion_tokens", 0),
+                "total_tokens": llm_usage.get("total_tokens", 0),
+                "llm_calls": llm_usage.get("call_count", 0),
+                "stage_totals_ms": monitoring.get("stage_totals_ms", {}),
+                "monitoring": monitoring,
             })
         except Exception as e:
             logger.error("Report %s failed: %s", rp.key, e, exc_info=True)
@@ -139,6 +155,12 @@ def run_batch(args, reports) -> dict:
                 "verdict_step": "",
                 "verdict_reason": f"运行异常: {str(e)[:80]}",
                 "elapsed_sec": round(time.time() - t_report, 1),
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "llm_calls": 0,
+                "stage_totals_ms": {},
+                "monitoring": {},
                 "error": str(e),
             })
         print(f"\n[{i}/{len(reports)}] done ({time.time() - t_report:.1f}s).")
@@ -148,12 +170,24 @@ def run_batch(args, reports) -> dict:
     n_fp = sum(1 for a in aggregate if a["verdict"] == "FP")
     n_unknown = sum(1 for a in aggregate if a["verdict"] == "UNKNOWN")
     n_err = len(aggregate) - n_tp - n_fp - n_unknown
+    total_prompt_tokens = sum(
+        item.get("prompt_tokens", 0) for item in aggregate
+    )
+    total_completion_tokens = sum(
+        item.get("completion_tokens", 0) for item in aggregate
+    )
+    total_tokens = sum(
+        item.get("total_tokens", 0) for item in aggregate
+    )
+    total_llm_calls = sum(
+        item.get("llm_calls", 0) for item in aggregate
+    )
 
     print("\n" + "=" * 70)
     print("BATCH SUMMARY")
     print("=" * 70)
-    print(f"{'report':<50}{'bug_type':<18}{'verdict':>6}  {'paths':>5} {'bound':>10}  {'time/s':>7}  step | reason")
-    print("-" * 128)
+    print(f"{'report':<50}{'bug_type':<18}{'verdict':>6}  {'paths':>5} {'bound':>10}  {'time/s':>7} {'llm':>4} {'tokens':>8}  step | reason")
+    print("-" * 142)
     for a in aggregate:
         step = (a.get("verdict_step") or "")[:24]
         reason = (a.get("verdict_reason") or "").replace("\n", " ")[:52]
@@ -162,10 +196,17 @@ def run_batch(args, reports) -> dict:
         bound = a.get("bound", 0) or 0
         bound_str = f"{bound:_}" if bound < 1e12 else f"{bound:.2e}"
         print(f"{a['report'][:50]:<50}{a['bug_type'][:18]:<18}{a['verdict']:>6}  "
-              f"{paths:>5} {bound_str:>10}  {et:>7.1f}  {step:<24} | {reason}")
-    print("-" * 128)
+              f"{paths:>5} {bound_str:>10}  {et:>7.1f} "
+              f"{a.get('llm_calls', 0):>4} {a.get('total_tokens', 0):>8}  "
+              f"{step:<24} | {reason}")
+    print("-" * 142)
     print(f"TOTAL: {len(aggregate)} | TP={n_tp}  FP={n_fp}  UNKNOWN={n_unknown}  "
           f"ERROR={n_err}  ({time.time() - t_all:.1f}s)")
+    print(
+        f"LLM: calls={total_llm_calls} prompt_tokens={total_prompt_tokens} "
+        f"completion_tokens={total_completion_tokens} "
+        f"total_tokens={total_tokens}"
+    )
 
     # Write aggregate JSON
     agg_out = (Path(args.batch_summary) if args.batch_summary
@@ -173,6 +214,12 @@ def run_batch(args, reports) -> dict:
     summary = {
         "total": len(aggregate), "tp": n_tp, "fp": n_fp,
         "unknown": n_unknown, "error": n_err,
+        "llm": {
+            "calls": total_llm_calls,
+            "prompt_tokens": total_prompt_tokens,
+            "completion_tokens": total_completion_tokens,
+            "total_tokens": total_tokens,
+        },
         "results": aggregate,
     }
     write_json_atomic(agg_out, summary)

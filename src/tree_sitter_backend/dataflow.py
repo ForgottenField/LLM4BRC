@@ -13,13 +13,28 @@ _TYPE_NODES = {
     "namespace_identifier", "auto", "decltype",
 }
 _COMPOUND_ASSIGNMENT = re.compile(r"(?:<<|>>|[-+*/%&|^])=")
-
-
 def split_def_use(
     node: SyntaxNode,
     text_of,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Return direct writes and reads of one statement or condition."""
+    if node.type == "field_initializer":
+        field = next(
+            (child for child in node.children if child.type == "field_identifier"),
+            None,
+        )
+        uses: list[str] = []
+        seen_field = field is None
+        for child in node.children:
+            if child is field:
+                seen_field = True
+                continue
+            if seen_field:
+                _extend_unique(uses, _expression_reads(child, text_of))
+        return (
+            (text_of(field),) if field is not None else (),
+            tuple(uses),
+        )
     if node.type == "update_expression":
         target = node.children[0] if node.children else None
         return (
@@ -33,6 +48,14 @@ def split_def_use(
         uses: list[str] = []
         if _COMPOUND_ASSIGNMENT.search(text_of(node)):
             _extend_unique(uses, _expression_reads(lhs, text_of))
+        else:
+            _extend_unique(
+                uses,
+                [
+                    value for value in _expression_reads(lhs, text_of)
+                    if value not in defines
+                ],
+            )
         _extend_unique(uses, _expression_reads(rhs, text_of))
         return tuple(defines), tuple(uses)
 
@@ -43,9 +66,18 @@ def split_def_use(
         if child.type == "assignment_expression":
             lhs = child.children[0] if child.children else None
             rhs = child.children[1] if len(child.children) > 1 else None
-            _extend_unique(defines, _target_names(lhs, text_of))
+            child_defines = _target_names(lhs, text_of)
+            _extend_unique(defines, child_defines)
             if _COMPOUND_ASSIGNMENT.search(text_of(child)):
                 _extend_unique(uses, _expression_reads(lhs, text_of))
+            else:
+                _extend_unique(
+                    uses,
+                    [
+                        value for value in _expression_reads(lhs, text_of)
+                        if value not in child_defines
+                    ],
+                )
             _extend_unique(uses, _expression_reads(rhs, text_of))
         elif child.type == "update_expression":
             target = child.children[0] if child.children else None
@@ -216,7 +248,11 @@ def _expression_reads(node: SyntaxNode | None, text_of) -> list[str]:
             _extend_unique(result, _expression_reads(child, text_of))
         return result
     if node.type == "field_expression":
-        return _target_names(node, text_of)
+        result: list[str] = []
+        base = node.children[0] if node.children else None
+        _extend_unique(result, _expression_reads(base, text_of))
+        _extend_unique(result, _target_names(node, text_of))
+        return result
     if node.type == "subscript_expression":
         result: list[str] = []
         for child in node.children:

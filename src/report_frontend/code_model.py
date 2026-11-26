@@ -16,8 +16,14 @@ one place, with its outcome recorded rather than assumed.
 That is what :class:`SourceCodeModel` is.  It replaces three near-duplicate
 resolvers that had grown up separately (``html_parser.resolve_report_source_file``,
 ``source_context.SourceContextExtractor._resolve_to_local``,
-``build_project_deps.resolve_source``) and it makes the two defects they shared
-impossible:
+``build_project_deps.resolve_source``).
+
+The configured source root is authoritative.  Report paths are identifiers
+from another machine, not local paths: their relative suffix is used to search
+the source tree, while absolute host paths, report URI bases, symlinks and
+``..`` components are refused when they would leave that tree.  A basename-only
+match is accepted only when unique and remains too weak for graph construction
+or other verdict-relevant source reads.
 """
 
 from __future__ import annotations
@@ -26,6 +32,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -43,7 +50,10 @@ KNOWN_BUILD_PREFIXES: tuple[str, ...] = (
 _SKIP_DIRS = frozenset({".git", "__pycache__", ".mypy_cache", ".pytest_cache"})
 
 #: Extensions a definition search will open.
-_SOURCE_SUFFIXES = (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh", ".inl")
+_SOURCE_SUFFIXES = (
+    ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh", ".hxx", ".ic",
+    ".inl", ".ipp", ".tcc",
+)
 
 #: Resolution strategies, weakest last.  ``embedded`` means the report itself
 #: carries that file's source, so no local file is needed for a snippet — but
@@ -52,6 +62,8 @@ STRATEGY_DIRECT = "direct"
 STRATEGY_BUILD_PREFIX = "build-prefix"
 STRATEGY_RELATIVE = "relative"
 STRATEGY_SUFFIX = "suffix"
+STRATEGY_CONTEXT = "report-context"
+STRATEGY_DEPENDENCY = "dependency"
 STRATEGY_BASENAME = "basename"
 STRATEGY_EMBEDDED = "embedded"
 STRATEGY_UNRESOLVED = "unresolved"
@@ -60,7 +72,12 @@ STRATEGY_UNRESOLVED = "unresolved"
 #: is in and ``basename`` is out on purpose: a suffix match pins the file's
 #: position in the tree, a basename match only pins its name.
 STRONG_STRATEGIES = frozenset({
-    STRATEGY_DIRECT, STRATEGY_BUILD_PREFIX, STRATEGY_RELATIVE, STRATEGY_SUFFIX,
+    STRATEGY_DIRECT,
+    STRATEGY_BUILD_PREFIX,
+    STRATEGY_RELATIVE,
+    STRATEGY_SUFFIX,
+    STRATEGY_CONTEXT,
+    STRATEGY_DEPENDENCY,
 })
 
 #: How many report-vs-tree disagreements one model reports in full.  The record
@@ -84,6 +101,34 @@ _MAX_LAZY_READ_RECORDS = 32
 _COMPANION_SUFFIXES = (".h", "-inl.h", ".cc", ".cpp", ".hh", ".hpp")
 
 
+def _is_within(path: Path, root: Path) -> bool:
+    """True when *path* stays inside *root* after symlink resolution."""
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def _path_components(value: str) -> list[str]:
+    """Split a reported analyzer-host path into portable path components."""
+    text = (value or "").replace("\\", "/")
+    if re.match(r"^[A-Za-z]:", text):
+        text = text[2:]
+    return [part for part in text.split("/") if part not in ("", ".")]
+
+
+def _reported_basename(value: str) -> str:
+    """The final meaningful component of a reported host path."""
+    parts = _path_components(value)
+    if not parts or parts[-1] == "..":
+        return ""
+    return parts[-1]
+
+
+def _function_short_name(value: str) -> str:
+    return (value or "").split("::")[-1].split("<", 1)[0].strip()
+
+
 @dataclass(frozen=True)
 class ResolvedFile:
     """Outcome of resolving one reported path against the local tree."""
@@ -91,11 +136,8 @@ class ResolvedFile:
     reported: str
     local: Optional[Path] = None
     strategy: str = STRATEGY_UNRESOLVED
-    #: Every local file that shares the reported path's name, **the chosen one
-    #: first**.  Non-empty only for a basename match (the one rung that cannot
-    #: tell same-named files apart); recorded so a name-only guess is visible
-    #: rather than silently accepted.  Use :attr:`rivals` for the ones it *did
-    #: not* choose.
+    #: Local candidates considered for an ambiguous resolution.  A
+    #: multi-element tuple means the resolver refused to choose among them.
     candidates: tuple[Path, ...] = ()
 
     @property
@@ -108,18 +150,25 @@ class ResolvedFile:
         return self.strategy in STRONG_STRATEGIES
 
     @property
+    def is_usable(self) -> bool:
+        """True when this match is safe to use as project source.
+
+        A basename-only match is not usable for analysis.  It remains on the
+        result for diagnostics, but source reads and graph construction must
+        require a positional strategy.
+        """
+        return self.local is not None and self.is_strong
+
+    @property
     def is_ambiguous(self) -> bool:
         return len(self.candidates) > 1
 
     @property
     def rivals(self) -> tuple[Path, ...]:
-        """The candidates the resolution passed over — empty when unambiguous.
-
-        The chosen file is the first element of ``candidates``, so anything
-        reporting the ambiguity must drop it: a message reading
-        ``X → X (also: X, Y)`` says the opposite of what it means.
-        """
-        return self.candidates[1:]
+        """Candidates other than the selected file; all of them if ambiguous."""
+        if self.local is None:
+            return self.candidates
+        return tuple(path for path in self.candidates if path != self.local)
 
     def to_dict(self) -> dict:
         return {
@@ -128,6 +177,25 @@ class ResolvedFile:
             "strategy": self.strategy,
             "ambiguous_with": [str(p) for p in self.rivals],
         }
+
+
+@dataclass(frozen=True)
+class ReportContextCandidate:
+    """One basename candidate scored against the report's own evidence."""
+
+    path: Path
+    source_similarity: float
+    matched_functions: tuple[str, ...] = ()
+    event_line_matches: int = 0
+    event_lines: tuple[int, ...] = ()
+
+    @property
+    def score(self) -> tuple[float, int, int]:
+        return (
+            self.source_similarity,
+            len(self.matched_functions),
+            self.event_line_matches,
+        )
 
 
 @dataclass
@@ -300,6 +368,7 @@ class SourceCodeModel:
         self.source_root = Path(source_root).resolve() if source_root else None
         self.prefixes = tuple(prefixes)
         self.uri_bases = tuple(uri_bases)
+        self.dependency_roots = self._discover_dependency_roots()
         #: True for a model from :func:`shared_model`, i.e. one every report in
         #: the process shares.  Such a model may hold only what is a fact about
         #: the *tree* — the resolution memo, the tree index — never per-report
@@ -311,6 +380,7 @@ class SourceCodeModel:
         #: ``reported path -> {line: code}`` for source the report embedded.
         self._embedded: dict[str, dict[int, str]] = {}
         self._resolved: dict[str, ResolvedFile] = {}
+        self._context_resolved: dict[str, ResolvedFile] = {}
         self._lines: dict[Path, list[str]] = {}
         #: ``local file -> bytes read`` for everything :meth:`materialize` read,
         #: and ``-1`` for a file it tried and could not read.  Membership is
@@ -335,18 +405,50 @@ class SourceCodeModel:
         self._drift_seen: set[tuple[str, int]] = set()
         self._drift_overflow = 0
 
+    def _discover_dependency_roots(self) -> tuple[Path, ...]:
+        """Project-local roots for vendored external/include files."""
+        if self.source_root is None:
+            return ()
+        external = self.source_root / "_external"
+        if not external.is_dir():
+            return ()
+        candidates = [
+            external / "include",
+            external / "sysroot" / "usr" / "include",
+        ]
+        candidates.extend(
+            path for path in external.glob("*/include") if path.is_dir()
+        )
+        return tuple(dict.fromkeys(
+            path.resolve() for path in candidates if path.is_dir()
+        ))
+
     # -- embedded source ---------------------------------------------------
 
-    def add_embedded(self, reported: str, lines: dict[int, str]) -> None:
+    def add_embedded(
+        self,
+        reported: str,
+        lines: dict[int, str],
+        *,
+        canonical: str | Path | None = None,
+    ) -> None:
         """Register source under the local file shared by every path alias.
 
         CSA may title a section ``./header.h`` or ``file.c`` while ``BUGFILE``
         uses the analyzer machine's absolute path.  Resolving first prevents
         those spellings from creating separate embedded-source entries.
+        ``canonical`` is used when the caller has already proven that a section
+        belongs to a strongly resolved file, even if the section name alone is
+        only a basename.
         """
         if reported and lines:
+            key = (
+                str(Path(canonical).resolve())
+                if canonical is not None
+                else self._embedded_key(reported)
+            )
             self._embedded.setdefault(
-                self._embedded_key(reported), {},
+                key, {},
             ).update(lines)
             # ``_embedded_key`` resolves the alias and may have cached an
             # unresolved answer before the source was registered.
@@ -358,8 +460,11 @@ class SourceCodeModel:
 
     def _embedded_key(self, reported: str) -> str:
         """Canonical key shared by BUGFILE and section-path spellings."""
-        local = self.resolve(reported).local
-        return str(local) if local is not None else reported
+        resolved = self.resolve(reported)
+        local_key = str(resolved.local) if resolved.local is not None else ""
+        if local_key and local_key in self._embedded:
+            return local_key
+        return local_key if resolved.is_usable else reported
 
     def _embedded_for(self, reported: str) -> dict[int, str]:
         return self._embedded.get(self._embedded_key(reported), {})
@@ -413,23 +518,30 @@ class SourceCodeModel:
                 continue
             reported_seen.add(ref.reported)
             local = ref.resolution.local
-            if local is None:
+            if local is None or not ref.resolution.is_usable:
                 if self.has_embedded(ref.reported):
-                    # No local file, but the report carries this one's source:
-                    # readable without the tree, which is why it is not a gap.
+                    # The local match is absent or too weak, but the report
+                    # carries this file's source.  Keep it as report evidence,
+                    # not as evidence about the user's checkout.
                     files.append({
                         "reported": ref.reported,
-                        "local": None,
+                        "local": str(local) if local is not None else None,
                         "strategy": ref.resolution.strategy,
                         "source": STRATEGY_EMBEDDED,
                         "lines": len(self._embedded_for(ref.reported)),
                         "bytes": 0,
                     })
                 else:
-                    unresolved.append({
+                    record = {
                         "reported": ref.reported,
                         "strategy": ref.resolution.strategy,
-                    })
+                    }
+                    if ref.resolution.candidates:
+                        record["candidates"] = [
+                            str(candidate)
+                            for candidate in ref.resolution.candidates[:8]
+                        ]
+                    unresolved.append(record)
                 continue
 
             key = Path(local)
@@ -528,13 +640,21 @@ class SourceCodeModel:
             return self._resolved[reported]
         result = self._resolve_uncached(reported)
         self._resolved[reported] = result
-        if not result.resolved:
-            logger.debug("unresolved report path: %s", reported)
-        elif result.is_ambiguous:
+        if result.is_ambiguous:
             logger.warning(
-                "ambiguous report path %s → %s (also: %s; matched by basename)",
-                reported, result.local,
-                ", ".join(str(p) for p in result.rivals[:3]),
+                "ambiguous report path %s matches %d files by basename; "
+                "refusing to choose one: %s",
+                reported,
+                len(result.candidates),
+                ", ".join(str(p) for p in result.candidates[:3]),
+            )
+        elif not result.resolved:
+            logger.debug("unresolved report path: %s", reported)
+        elif not result.is_strong:
+            logger.debug(
+                "weak basename match for report path %s: %s",
+                reported,
+                result.local,
             )
         return result
 
@@ -543,8 +663,175 @@ class SourceCodeModel:
         hit = self.resolve(reported)
         return hit.local if hit.is_strong else None
 
+    def report_context_candidates(
+        self,
+        reported: str,
+        finding,
+    ) -> list[ReportContextCandidate]:
+        """Score every basename candidate against the report's own evidence.
+
+        This is an explicit fallback for reports that spell a crossed file as a
+        basename only.  Candidate selection uses the embedded source section,
+        functions named by the reported path, and event lines.  The candidates
+        are evidence only; :meth:`resolve_from_report_context` promotes one
+        only when it is the unique best match.
+        """
+        plain = self.resolve(reported)
+        if plain.strategy != STRATEGY_BASENAME or not plain.candidates:
+            return []
+        if self.source_root is None:
+            return []
+
+        embedded = self._embedded_for(reported)
+        embedded_lines = [
+            embedded[number].strip()
+            for number in sorted(embedded)
+            if embedded[number].strip()
+        ]
+        basename = _reported_basename(reported)
+        function_names: set[str] = set()
+        event_lines: set[int] = set()
+        reported_function = str(getattr(finding, "function", "") or "")
+        if reported_function:
+            function_names.add(_function_short_name(reported_function))
+        for step in getattr(finding, "steps", ()) or ():
+            location = getattr(step, "location", None)
+            step_file = str(getattr(location, "file", "") or "")
+            if basename and _reported_basename(step_file) == basename:
+                line = int(getattr(location, "line", 0) or 0)
+                if line > 0:
+                    event_lines.add(line)
+                for name in (
+                    getattr(step, "function", ""),
+                    getattr(step, "callee", ""),
+                ):
+                    if name:
+                        function_names.add(_function_short_name(str(name)))
+
+        candidates: list[ReportContextCandidate] = []
+        for candidate in plain.candidates:
+            try:
+                local = candidate.resolve()
+            except OSError:
+                continue
+            if not _is_within(local, self.source_root) or not local.is_file():
+                continue
+            local_lines = [
+                line.strip() for line in self.lines(local) if line.strip()
+            ]
+            similarity = (
+                SequenceMatcher(
+                    None, embedded_lines, local_lines, autojunk=False,
+                ).ratio()
+                if embedded_lines and local_lines
+                else 0.0
+            )
+            functions = []
+            if function_names:
+                from tree_sitter_backend import TreeSitterBackend
+
+                index = TreeSitterBackend().build_index(
+                    [local], self.source_root,
+                )
+                functions = [
+                    info.qualified_name
+                    for info in index.functions.values()
+                    if info.file == str(local)
+                    and _function_short_name(info.qualified_name)
+                    in function_names
+                ]
+            line_matches = 0
+            if functions:
+                for line in event_lines:
+                    if any(
+                        info.start_line <= line <= info.end_line
+                        for info in index.functions.values()
+                        if info.file == str(local)
+                        and info.qualified_name in functions
+                    ):
+                        line_matches += 1
+            candidates.append(ReportContextCandidate(
+                path=local,
+                source_similarity=round(similarity, 6),
+                matched_functions=tuple(sorted(set(functions))),
+                event_line_matches=line_matches,
+                event_lines=tuple(sorted(event_lines)),
+            ))
+        return sorted(
+            candidates,
+            key=lambda candidate: (candidate.score, str(candidate.path)),
+            reverse=True,
+        )
+
+    def resolve_from_report_context(
+        self,
+        reported: str,
+        finding,
+    ) -> ResolvedFile:
+        """Promote a basename candidate only when report evidence is decisive."""
+        cached = self._context_resolved.get(reported)
+        if cached is not None:
+            return cached
+        plain = self.resolve(reported)
+        if plain.is_usable or plain.strategy != STRATEGY_BASENAME:
+            self._context_resolved[reported] = plain
+            return plain
+
+        ranked = self.report_context_candidates(reported, finding)
+        if not ranked:
+            self._context_resolved[reported] = plain
+            return plain
+        top = ranked[0]
+        runner_up = ranked[1] if len(ranked) > 1 else None
+        minimum_similarity = 0.92 if runner_up is None else 0.85
+        decisive = top.source_similarity >= minimum_similarity
+        if runner_up is not None and runner_up.score >= top.score:
+            decisive = False
+        if not decisive:
+            logger.info(
+                "report-context basename %s remains unresolved: %s",
+                reported,
+                [
+                    {
+                        "path": str(candidate.path),
+                        "similarity": candidate.source_similarity,
+                        "functions": candidate.matched_functions,
+                        "line_matches": candidate.event_line_matches,
+                    }
+                    for candidate in ranked[:4]
+                ],
+            )
+            self._context_resolved[reported] = plain
+            return plain
+
+        promoted = ResolvedFile(
+            reported=reported,
+            local=top.path,
+            strategy=STRATEGY_CONTEXT,
+            candidates=(top.path,),
+        )
+        logger.info(
+            "report-context basename %s -> %s "
+            "(source similarity %.3f, functions=%s, line matches=%d)",
+            reported,
+            top.path,
+            top.source_similarity,
+            list(top.matched_functions),
+            top.event_line_matches,
+        )
+        self._context_resolved[reported] = promoted
+        self._resolved[reported] = promoted
+        return promoted
+
     def _resolve_uncached(self, reported: str) -> ResolvedFile:
-        """The resolution ladder.  Each rung is a strictly weaker claim."""
+        """Resolve a reported path strictly inside the configured source root.
+
+        A report path is an analyzer-host path, not a path on this machine.  Its
+        useful information is the relative suffix it carries.  Only a path that
+        resolves inside ``source_root`` may be read as project source;
+        absolute host paths, report URI bases, and ``..`` components never
+        escape that boundary.
+        """
         raw = (reported or "").strip()
         if not raw:
             return ResolvedFile(reported=reported, strategy=STRATEGY_UNRESOLVED)
@@ -554,20 +841,34 @@ class SourceCodeModel:
         #    still be found below; both answers are useful and both are kept.
         embedded = raw in self._embedded
 
+        root = self.source_root.resolve() if self.source_root is not None else None
+        if root is None:
+            if embedded:
+                return ResolvedFile(raw, None, STRATEGY_EMBEDDED)
+            return ResolvedFile(raw, None, STRATEGY_UNRESOLVED)
+
         candidate = Path(raw)
-        # 1. The build machine's path is this machine's path.
-        if candidate.is_absolute() and candidate.is_file():
-            return ResolvedFile(raw, candidate.resolve(), STRATEGY_DIRECT)
+        # 1. Accept a direct path only when it is genuinely inside the
+        #    configured project.  Merely existing on this machine does not make
+        #    an analyzer-host path authoritative.
+        if candidate.is_absolute():
+            direct = candidate.resolve()
+            if _is_within(direct, root) and direct.is_file():
+                return ResolvedFile(raw, direct, STRATEGY_DIRECT)
 
         if self.source_root is not None:
             # 2. Strip a known build root and join the remainder onto ours,
             #    trimming leading components until something exists — reports
             #    spell the project directory once or twice depending on how
             #    the build was laid out.
+            raw_posix = raw.replace("\\", "/")
             for prefix in sorted(self.prefixes, key=len, reverse=True):
-                if raw.startswith(prefix):
+                prefix_posix = prefix.replace("\\", "/")
+                if raw_posix.startswith(prefix_posix):
                     hit = self._join_trimmed(
-                        raw[len(prefix):].lstrip("/"), STRATEGY_BUILD_PREFIX, raw,
+                        raw_posix[len(prefix_posix):].lstrip("/"),
+                        STRATEGY_BUILD_PREFIX,
+                        raw,
                     )
                     if hit:
                         return hit
@@ -577,10 +878,15 @@ class SourceCodeModel:
                 hit = self._join_trimmed(raw, STRATEGY_RELATIVE, raw)
                 if hit:
                     return hit
-                # ... and possibly to one of the URI bases the document named.
                 for base in self.uri_bases:
+                    try:
+                        resolved_base = Path(base).expanduser().resolve()
+                    except OSError:
+                        continue
+                    if not _is_within(resolved_base, root):
+                        continue
                     hit = self._join_trimmed(
-                        raw, STRATEGY_RELATIVE, raw, base=Path(base),
+                        raw, STRATEGY_RELATIVE, raw, base=resolved_base,
                     )
                     if hit:
                         return hit
@@ -588,22 +894,30 @@ class SourceCodeModel:
             # 4. Longest suffix present in the tree: pins the position, so it
             #    survives an arbitrary (build-machine) prefix and a tree whose
             #    top-level directory is named differently.
-            parts = [p for p in raw.split("/") if p not in ("", ".")]
+            parts = _path_components(raw)
+            index = _index_for(root)
             for cut in range(len(parts)):
-                rel = "/".join(parts[cut:])
-                index = _index_for(self.source_root)
+                rel_parts = parts[cut:]
+                if not rel_parts or any(part == ".." for part in rel_parts):
+                    continue
+                rel = "/".join(rel_parts)
                 if index.has_relative(rel):
-                    return ResolvedFile(
-                        raw, (self.source_root / rel).resolve(), STRATEGY_SUFFIX,
-                    )
+                    local = (root / rel).resolve()
+                    if _is_within(local, root):
+                        return ResolvedFile(raw, local, STRATEGY_SUFFIX)
 
-        # 5. Basename: weakest, and the only one that can be ambiguous.
-        hits = (
-            _index_for(self.source_root).basenames(candidate.name)
-            if self.source_root is not None else []
-        )
-        if hits:
+        dependency = self._resolve_dependency_path(raw)
+        if dependency is not None:
+            return dependency
+
+        # 5. Basename: a last resort, accepted only when unique.  An ambiguous
+        #    basename remains unresolved with its candidates for diagnostics.
+        basename = _reported_basename(raw)
+        hits = index.basenames(basename) if basename else []
+        if len(hits) == 1:
             return ResolvedFile(raw, hits[0], STRATEGY_BASENAME, tuple(hits))
+        if len(hits) > 1:
+            return ResolvedFile(raw, None, STRATEGY_BASENAME, tuple(hits))
 
         if embedded:
             return ResolvedFile(raw, None, STRATEGY_EMBEDDED)
@@ -612,22 +926,64 @@ class SourceCodeModel:
     def _join_trimmed(
         self, rel: str, strategy: str, original: str, base: Optional[Path] = None,
     ) -> Optional[ResolvedFile]:
-        """Join *rel* under the root, dropping leading components until it hits.
+        """Join *rel* under the root without allowing it to leave that root.
 
         ``.../faiss/faiss/impl/io.cpp`` → try ``faiss/faiss/impl/io.cpp``, then
         ``faiss/impl/io.cpp``, then ``impl/io.cpp``.  Without the trimming, a
         report from a checkout whose root is one level deeper than the local
-        one resolves to nothing and falls through to the basename guess.
+        one would not be found.  Every candidate is resolved and re-checked
+        against the root so ``..`` and symlinks cannot escape it.
         """
         root = base or self.source_root
         if root is None:
             return None
-        parts = [p for p in rel.replace("\\", "/").split("/") if p not in ("", ".")]
+        root = root.resolve()
+        if self.source_root is not None and not _is_within(
+            root, self.source_root.resolve(),
+        ):
+            return None
+        parts = _path_components(rel)
         for cut in range(len(parts)):
             local = root.joinpath(*parts[cut:])
-            if local.is_file():
+            try:
+                resolved = local.resolve()
+            except OSError:
+                continue
+            if not _is_within(resolved, root):
+                continue
+            if resolved.is_file():
                 return ResolvedFile(
-                    reported=original, local=local.resolve(), strategy=strategy,
+                    reported=original, local=resolved, strategy=strategy,
+                )
+        return None
+
+    def _resolve_dependency_path(self, reported: str) -> ResolvedFile | None:
+        """Resolve a report path under a project-local dependency root."""
+        if not self.dependency_roots:
+            return None
+        parts = _path_components(reported)
+        for cut in range(len(parts)):
+            rel_parts = parts[cut:]
+            if not rel_parts or any(part == ".." for part in rel_parts):
+                continue
+            rel = "/".join(rel_parts)
+            matches: list[Path] = []
+            for root in self.dependency_roots:
+                if not _index_for(root).has_relative(rel):
+                    continue
+                local = (root / rel).resolve()
+                if _is_within(local, root) and local.is_file():
+                    matches.append(local)
+            if len(matches) == 1:
+                return ResolvedFile(
+                    reported, matches[0], STRATEGY_DEPENDENCY,
+                )
+            if len(matches) > 1:
+                return ResolvedFile(
+                    reported,
+                    None,
+                    STRATEGY_DEPENDENCY,
+                    tuple(matches),
                 )
         return None
 
@@ -655,6 +1011,15 @@ class SourceCodeModel:
         be read is read *once*, not once per caller.
         """
         key = Path(local)
+        if self.source_root is None or not _is_within(key, self.source_root):
+            logger.debug(
+                "refusing to read source outside project root %s: %s",
+                self.source_root,
+                key,
+            )
+            self._lines[key] = []
+            self._materialized[key] = -1
+            return None
         try:
             text = key.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
@@ -720,7 +1085,7 @@ class SourceCodeModel:
                 return window
 
         resolved = self.resolve(reported)
-        if not resolved.local:
+        if not resolved.is_usable:
             return {}
         window = self.read_range(resolved.local, line - radius, line + radius)
         # Tie each line to the *file* it came from so a multi-file report's
@@ -746,7 +1111,7 @@ class SourceCodeModel:
         list cannot read as a small one.
         """
         resolved = self.resolve(reported)
-        if not resolved.local:
+        if not resolved.is_usable:
             return
         local = self.read_range(
             resolved.local, min(window), max(window), keep_blank=True,
@@ -1014,7 +1379,9 @@ class SourceCodeModel:
             refs.append(
                 CodeReference(
                     reported=reported, line=line, role=role,
-                    resolution=self.resolve(reported),
+                    resolution=self.resolve_from_report_context(
+                        reported, finding,
+                    ),
                 )
             )
 
@@ -1032,19 +1399,26 @@ class SourceCodeModel:
         return refs
 
     def unresolved(self, finding) -> list[CodeReference]:
-        """References that did not resolve — a report the pipeline cannot place."""
-        return [r for r in self.references(finding) if not r.resolution.resolved]
+        """References without a positional match inside the project root."""
+        return [
+            r for r in self.references(finding)
+            if not r.resolution.is_usable
+        ]
 
     def summary(self, finding) -> dict:
         """A small, serialisable description of "report ↔ code" for one finding."""
         refs = self.references(finding)
         files = {r.reported for r in refs}
-        resolved_files = {r.reported for r in refs if r.resolution.resolved}
+        resolved_files = {
+            r.reported for r in refs if r.resolution.is_usable
+        }
         return {
             "source_root": str(self.source_root) if self.source_root else None,
             "reported_files": len(files),
             "resolved_files": len(resolved_files),
-            "unresolved": [r.reported for r in refs if not r.resolution.resolved],
+            "unresolved": [
+                r.reported for r in refs if not r.resolution.is_usable
+            ],
             "weak": [
                 r.reported for r in refs
                 if r.resolution.resolved

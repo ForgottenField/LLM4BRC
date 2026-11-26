@@ -294,7 +294,7 @@ class CalleePathCache:
 class ShortestPathComputer:
     """Enumerate and rank path candidates by shortest-path metric.
 
-    Performs DFS on a :class:`CFGBranchTree`, respecting ConflictChecker tags:
+    Performs DFS on a :class:`CFGBranchTree`, respecting branch verdict tags:
     contradictory branches are pruned, consistent branches are auto-confirmed,
     and insufficient_info branches are explored both ways.
 
@@ -334,7 +334,7 @@ class ShortestPathComputer:
         respecting paths.
 
         Args:
-            tree: The segment's CFG branch tree (with ConflictChecker tags).
+            tree: The segment's CFG branch tree with branch verdict tags.
             k: Maximum number of candidates to return.
             postcondition: Optional :class:`Postcondition` — if set, only
                 candidates matching its branch direction are retained.

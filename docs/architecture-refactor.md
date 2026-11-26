@@ -2,7 +2,7 @@
 
 ## 1. Overall Flow
 
-The ten-stage pipeline remains structurally sound:
+The active stage sequence remains structurally sound:
 
 ```text
 report frontend
@@ -51,19 +51,15 @@ existing deterministic solver and result contract.
 
 ## 3. Service Layer
 
-### `services/constraint_service.py`
+### `pipeline/stage4_solver.py`
 
-`GlobalConstraintService` owns:
+`Stage4ConstraintSolver` owns:
 
-1. build the global constraint bundle;
-2. merge the semantic context;
-3. run deterministic conflict checks;
-4. call the constraint LLM only when needed;
-5. validate the response;
-6. return bundle and solution together.
-
-`FPAnalyzer` delegates to this service and only stores/exposes the resulting
-state.
+1. deterministic checks over the ordered execution constraint sequence;
+2. source-fact/effect bundle construction for semantic context;
+3. one global LLM solve when deterministic checks cannot decide;
+4. validation of contradiction basis IDs;
+5. the global `sat/unsat/unknown` result consumed by later stages.
 
 ### `services/semantic_service.py`
 
@@ -88,17 +84,6 @@ state.
 The path-space exhaustion and model-response failure exceptions are exported by
 `services.path_analyzer` as compatibility aliases, but their ownership is now
 in the selection service.
-
-### `services/assumption_feasibility_service.py`
-
-`AssumptionFeasibilityService` owns:
-
-- extraction of CSA assumptions from each path segment;
-- deterministic checks against known project field values;
-- one batched LLM check for assumptions that cannot be decided;
-- conversion of violated and consistent assumptions into hard constraints.
-
-`FPAnalyzer` keeps thin compatibility wrappers for existing callers and tests.
 
 ### `path/rendering.py`
 

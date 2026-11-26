@@ -63,6 +63,22 @@ def test_openai_provider_forwards_canonical_messages(mock_openai) -> None:
     assert kwargs["messages"] == MESSAGES
 
 
+@patch("llm_client.openai_provider.OpenAI")
+def test_openai_provider_forwards_configured_base_url(mock_openai) -> None:
+    provider = OpenAIProvider(LLMConfig(
+        provider_name="gpt",
+        api_key="test",
+        base_url="https://gateway.example/v1",
+        default_model="custom-model",
+    ))
+
+    assert provider.config.default_model == "custom-model"
+    assert (
+        mock_openai.call_args.kwargs["base_url"]
+        == "https://gateway.example/v1"
+    )
+
+
 @patch("llm_client.anthropic_provider.Anthropic")
 def test_anthropic_provider_splits_system_and_chat_messages(mock_anthropic) -> None:
     mock_anthropic.return_value.messages.create.return_value = _anthropic_response()
@@ -73,3 +89,18 @@ def test_anthropic_provider_splits_system_and_chat_messages(mock_anthropic) -> N
     kwargs = mock_anthropic.return_value.messages.create.call_args.kwargs
     assert kwargs["system"] == "system instructions"
     assert kwargs["messages"] == [{"role": "user", "content": "user prompt"}]
+
+
+@patch("llm_client.anthropic_provider.Anthropic")
+def test_anthropic_provider_forwards_configured_base_url(mock_anthropic) -> None:
+    ClaudeProvider(LLMConfig(
+        provider_name="claude",
+        api_key="test",
+        base_url="https://gateway.example",
+        default_model="claude-custom",
+    ))
+
+    assert (
+        mock_anthropic.call_args.kwargs["base_url"]
+        == "https://gateway.example"
+    )

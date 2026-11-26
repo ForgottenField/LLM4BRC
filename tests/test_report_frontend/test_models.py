@@ -44,7 +44,7 @@ class TestEnumerations:
         assert Severity.coerce("flarp") is Severity.UNKNOWN
         assert Severity.coerce(None) is Severity.UNKNOWN
 
-    def test_constraint_kinds_are_the_ones_stages_4_and_6b_scan(self) -> None:
+    def test_constraint_kinds_are_the_ones_stage_4_scans(self) -> None:
         assert CONSTRAINT_STEP_KINDS == frozenset(
             {StepKind.ASSUME, StepKind.CONTROL}
         )

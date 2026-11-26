@@ -65,7 +65,6 @@ ALIASES: dict[str, str] = {
     "infer_entry_function": "pipeline.stages",
     "build_slice_mask": "pipeline.stages",
     "parse_report": "pipeline.stages",
-    "run_branch_filter": "pipeline.stages",
     "segment_path": "pipeline.stages",
 }
 

@@ -13,7 +13,7 @@ class PathAnalyzerPort(Protocol):
 
     model_name: str
     project_name: str
-    domain_facts_text: str
+    semantic_constraints_text: str
     lite_evidence: str
     global_constraint_bundle: Any
     global_constraint_solution: dict | None
@@ -23,7 +23,7 @@ class PathAnalyzerPort(Protocol):
 
     def ensure_project_name(self, project_name: str) -> None: ...
 
-    def set_domain_facts_text(self, text: str) -> None: ...
+    def set_semantic_constraints_text(self, text: str) -> None: ...
 
     def set_lite_evidence(self, text: str) -> None: ...
 

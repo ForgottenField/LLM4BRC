@@ -1,8 +1,9 @@
-# CSA 报告分类流水线的十个阶段
+# CSA report-classification pipeline
 
-本仓库把一份 Clang Static Analyzer (CSA) 的 HTML 报告判定为 **TP / FP / UNKNOWN**，并在 TP 时生成
-可编译的 POC。本文是该方法的**唯一权威描述**：十个阶段的顺序、每阶段的输入输出、判定出口、
-以及代码位置。`CLAUDE.md` 只保留索引，细节以本文为准。
+The pipeline classifies one Clang Static Analyzer (CSA) finding as
+**TP / FP / UNKNOWN** and can generate a POC for TP. Stage numbers are historical
+identifiers: Stage 6 builds critical-path coverage, Stage 7 selects and solves
+the exact path space, and Stages 8-10 remain transitional legacy stages.
 
 > 行号锚点均针对基线提交 `6017755`；重构后请以**函数名**为准（行号会漂移）。
 
@@ -19,41 +20,50 @@
                  └───────────────────────┬──────────────────────────────┘
                                          ▼
                  ┌──────────────────────────────────────────────────────┐
-                 │ 阶段 2  路径分段  →  SegmentInfo[]                    │
+                 │ 阶段 2  global trace anchoring                       │
+                 │    → TraceExecution + pruned executed code           │
                  └───────────────────────┬──────────────────────────────┘
                                          ▼
                  ┌──────────────────────────────────────────────────────┐
-                 │ 阶段 3  PDG 反向切片  →  SliceMask                    │
+                 │ Stage 3  critical branches → SliceMask               │
                  └───────────────────────┬──────────────────────────────┘
                                          ▼
                  ┌──────────────────────────────────────────────────────┐
-                 │ 阶段 4  假设可行性  →  hard_constraints + state       │
+                 │ Stage 4  constraints + deterministic consistency     │
+                 │    → path constraints, state, global sat/unsat       │
+                 │    → report-path and fatal-guard checks              │
+                 └───────────────────────┬──────────────────────────────┘
+                                         │
+                     deterministic FP   │
+                                      ▼  │
+                                 ┌─────────┐
+                                 │  FP     │
+                                 └─────────┘
+                                         │ no decisive conflict
+                                         ▼
+                 ┌──────────────────────────────────────────────────────┐
+                 │ Stage 5  Semantic Constraint Recovery               │
+                 │    trace/dependency scope → function summaries       │
+                 │    → finite domains, bounds, nullability, implications│
                  └───────────────────────┬──────────────────────────────┘
                                          ▼
                  ┌──────────────────────────────────────────────────────┐
-                 │ 阶段 5  分支过滤  →  consistent/contradictory/        │
-                 │                     insufficient（4 层冲突 + A/B/C）   │
+                 │ Stage 6  Critical Path Coverage                      │
+                 │    T/F/N cover groups → structural and semantic       │
+                 │    pruning → path patterns and consistency metrics    │
                  └───────────────────────┬──────────────────────────────┘
                                          ▼
-        ┌────────────────────────────────────────────────────────────────┐
-        │ 阶段 6  确定性闸门（无 LLM），共用一个早返回出口               │
-        │   6a 报告自身路径把同一条件判成两个方向 ⇒ 不可实现             │
-        │   6b 入口状态制造：报告的 null 入口假设 + 自己的路径穿过       │
-        │      函数体内必然终止的致命检查 ⇒ 不可实现                     │
-        └───────────────┬────────────────────────────┬───────────────────┘
-                  矛盾 ✗ │                            │ 均不成立
-                        ▼                            ▼
-                   ┌─────────┐      ┌────────────────────────────────────┐
-                   │  FP     │      │ 阶段 7  语义有限域闸门（LLM）      │
-                   └─────────┘      │   （前置：domain supplement 事实） │
-                                    └───────┬──────────────┬─────────────┘
-                                      矛盾 ✗ │              │ 无矛盾
-                                            ▼              ▼
-                                       ┌─────────┐  ┌───────────────────────────┐
-                                       │  FP     │  │ 阶段 8  路径空间收集与压缩│
-                                       └─────────┘  │  → bound / reduced_bound  │
-                                                    └───────────┬───────────────┘
-                                                                ▼
+                 ┌──────────────────────────────────────────────────────┐
+                 │ Stage 7  Path Selection and Feasibility              │
+                 │    coverage-guided exact paths → constraints         │
+                 │    → deterministic/LLM solve → TP / FP / UNKNOWN     │
+                 └───────────────────────┬──────────────────────────────┘
+                                         ▼
+                                    ┌───────────────────────────┐
+                                    │ 阶段 8  路径空间收集与压缩│
+                                    │  → bound / reduced_bound  │
+                                    └───────────┬───────────────┘
+                                                ▼
                                     ┌────────────────────────────────────────┐
                                     │ 阶段 9  路径选择（组合枚举 + 重选）    │
                                     │   ↺ 每条可行路径交给阶段 10            │
@@ -71,20 +81,18 @@
 
 ## 1. 阶段一览
 
-**编排住在 `pipeline/`**（根目录的 `run_pipeline.py` 只是运行器：参数、凭据加载、
-`main()`、以及给评测工具用的兼容再导出）。`process_report`（`pipeline/runner.py`）就是这张表本身
-——十个阶段 = 十次调用 `_stageN_*`，每个适配器的函数体是原先那个大函数的对应行范围**逐字**搬入。
-下表的"代码位置"给到模块级：`runner.*` 是阶段适配器，其余是不随阶段变化的实现模块。
+Orchestration lives in `pipeline/`. `process_report` in
+`pipeline/runner.py` calls the active stage adapters in order.
 
 | # | 阶段 | 输入 | 产出 | 代码位置 |
 |---|------|------|------|----------|
 | 1 | 报告解析与工程装配 | `report.html`（或 `.sarif[::finding]`）+ `--project`/`--source-root` | `ReportRef`, `LoadedReport`, `ParsedReport`, `bug_path`, `SDG`, `CFGCacheSet` | `runner._stage1_parse`/`_stage1_assemble`/`_stage1_resolve_entry`；`project_paths`（`_resolve_paths`, `_infer_source_root`, `_check_pdg_artifact_version`, `load_sdg`, `_resolve_cfg_cache`）；`stages.parse_report`/`_infer_entry_function`；`batch._collect_reports`；`ReportFrontend` → `report_bridge` |
-| 2 | 路径分段 | `ParsedReport`, `SDG` | `SegmentInfo[]`（每段带 `function_file`/`function_name`） | `runner._stage2_segment`/`_stage2_extend_caches`；`cfg_feasibility.segment_path`；`CFGCacheSet.ensure` |
-| 3 | PDG 反向切片 | `SDG`, `bug_path` | `SliceMask`, `SliceResult` | `runner._stage3_slice`；`stages.build_slice_mask`；`path_seed_extractor`, `slicer`, `slice_mask` |
-| 4 | 假设可行性 | `ParsedReport`, `SDG` | `hard_constraints`, `cumulative_state`（+ `FPAnalyzer`） | `runner._stage4_assumptions`；`FPAnalyzer.check_assumptions_feasibility` |
-| 5 | 分支过滤 | 段 + CFG cache + `SliceMask` | 每段 `consistent`/`contradictory`/`insufficient` 分支 | `runner._stage5_branch_filter`；`stages.run_branch_filter`；`CFGBranchExtractor`, `ConflictChecker` |
-| 6 | **确定性一致性闸门**（6a 自相矛盾 / 6b 入口状态制造） | 段的分支树 + 报告事件 + bug 文件 | **FP，直接返回** | `runner._stage6_gate`；`report_consistency.detect_report_contradictions`, `entry_state.detect_fabricated_entry_state` |
-| 7 | **语义有限域闸门** | `ParsedReport` + domain facts | **FP，直接返回** | `runner._stage7_preamble`/`_stage7_supplement`/`_stage7_gate`；`extract_domain_facts`/`format_domain_facts`, `FPAnalyzer.semantic_fp_reason` |
+| 2 | Global trace anchoring | `ParsedReport`, `bug_path`, `SDG`, and Stage 1 `FunctionCatalog` | `TraceExecution` with report anchors, branch decisions, reachable code fragments, pruned lines, and unknown branches | `runner._stage2_trace`/`_stage2_extend_caches`; `pipeline.trace_path.build_trace_execution`; `pipeline.function_catalog`; `CFGCacheSet.ensure` |
+| 3 | Critical Branch Extraction | `ParsedReport`, `TraceExecution`, `SDG` | `CriticalBranchAnalysis`, compatibility `SliceMask`/`SliceResult` | `runner._stage3_slice`; `pipeline.critical_branches`; `pipeline.graph_expansion`; `pipeline.call_resolution` |
+| 4 | Constraint sequence solve and deterministic consistency | `TraceExecution`, `CriticalBranchAnalysis`, CFG/PDG, report events, bug source | `ConstraintRepresentation`, global `sat/unsat/unknown`, report-path contradiction evidence, fatal-guard entry-state evidence | `runner._stage4_constraints`; `pipeline.execution_constraints`; `pipeline.stage4_solver`; `validation.report_consistency`; `validation.entry_state` |
+| 5 | Semantic Constraint Recovery | `TraceExecution`, `CriticalBranchAnalysis`, Stage 4 constraints, function catalog, PDG/SDG | Function semantic summaries and typed semantic constraints | `runner._stage5_semantic_recovery`; `pipeline.semantic_constraints`; `semantic.domain_facts` |
+| 6 | Critical Path Coverage | Stage 3 critical branches, Stage 5 semantic dependencies/constraints, CFG, report trace | T/F/N coverage obligations, structurally pruned path patterns, semantic conflicts, loop-impact status, and report-path consistency metrics | `pipeline.path_coverage`; `tools.analyze_path_coverage` |
+| 7 | Path Selection and Constraint Feasibility | Stage 4 path constraints, Stage 5 semantic constraints, Stage 6 exact path patterns | Coverage-guided path selection, deterministic checks, one LLM solve per unresolved path, report verdict | `pipeline.stage7_path_selection`; `pipeline.llm_constraint_solver` |
 | 8 | 路径空间收集与压缩 | 段的可行候选 | `whole_path_bound`, `node_relevance`, CI 分组 | `runner._stage8_path_space`；`collect_path_space`, `classify_branch_relevance`, `reduce_path_space`, `annotate_ci_groups`, `iter_combinations` |
 | 9 | 路径选择 | 压缩后的路径空间 | 可行 `selections`（或各推广结论） | `exploration._run_path_attempts`；`selection.run_path_selection`；`FPAnalyzer._select_feasible_path_segments`, `_reselect_conflicting` |
 | 10 | POC 验证与结论 | `selections` | **TP / FP / UNKNOWN** + `poc_*.cpp`（无路径报告直接 UNKNOWN，不生成 POC） | `exploration._run_path_attempts`/`_aggregate_exploration`；`selection._verify_path`/`_no_path_verdict`；`FPAnalyzer._complete_constraints`/`generate_poc`, `SimulationVerifier` |
@@ -93,13 +101,12 @@
 `_run_path_attempts` 里的四处 `concl` 分支写下，再由 `_aggregate_exploration`（扫过若干条不同
 路径之后）在必要处改写；`runner._build_output_dict` 只做序列化，不参与判断。
 
-阶段 1–3 是**纯确定性装配**；4 有 LLM；5 是确定性判定 + LLM 复核；
-**6（6a/6b）与 7 是三条"枚举前就返回 FP"的闸门**（6 的两条是确定性的，见 §3）；
-8 纯确定性；9–10 是本方法的判定核心。
-
-阶段 6 的两条判据共享一个早返回出口：命中任一条 ⇒ 结果 JSON 带各自的证据块
-（`report_self_contradiction` / `entry_state_fabrication`）、**无 `poc_result`**、在阶段 8 之前返回。
-两条都不命中才继续。
+Stages 1-3 are deterministic assembly. Stage 4 builds the global constraint
+representation, solves it, and runs the two deterministic report checks that
+were formerly a separate consistency stage. A decisive Stage 4 result writes FP
+immediately. Stage 5 recovers semantic constraints that are not explicit in the
+reported linear path and injects them into later prompts. Stages 8-10 own
+path-space reduction, selection, and POC verification.
 
 ---
 
@@ -134,6 +141,50 @@ per-block reaching-definition `IN/OUT` fixed points, so mutually exclusive
 branch definitions remain distinct at a join instead of being serialized by
 source order.
 
+C++ constructor `field_initializer_list` entries are emitted as `initializer`
+nodes before body statements in the entry block. Each member initializer
+defines its field, reads its argument expressions, contributes call references,
+and participates in reaching-definition analysis. Initializers are represented
+in source order; constructor member initialization order is still governed by
+field declaration order in C++, which the bounded function graph does not
+reconstruct.
+
+Structured goto/label edges are represented explicitly. A label starts its own
+basic block, `goto label` records a pending edge, and resolved edges use kind
+`goto`. Control nodes retain the owning statement start line separately from
+the condition range, allowing anchors on `do {` to map to the bottom condition.
+
+Stage 1 also builds a `FunctionCatalog` for the report. Each ordered path event
+is bound once to a `FunctionInfo`, function source span/text, PDG node IDs, a
+`FunctionGraph`, and source-line `ControlSite` entries carrying true/false CFG
+successors. The catalog is indexed by event ordinal and by composite
+`(reported file, line, function name)`, so Stage 2 does not rescan the SDG or
+all function graphs.
+
+Each mapped source line also has a `SourceCFGBinding`: raw function identity,
+configured function identity, compiler-preprocessed line numbers, configured
+graph node IDs and text, CFG block IDs, control-site IDs, and raw macro names.
+This keeps preprocessing provenance attached to every CFG lookup. Graph cache
+schema v9 is required because graph nodes now persist both original and
+preprocessed positions, include constructor initializer nodes, and the function
+index records declaration-only and virtual method metadata.
+
+Configured AST scope traversal uses the node's complete generated-byte span to
+test for target-file origins. It no longer prunes a cross-file `namespace`,
+`declaration_list`, or Tree-sitter `ERROR` node solely because that node starts
+in an included header. Mixed-origin containers are traversed until target-file
+functions are recovered, while containers with no target origin remain pruned.
+
+Before configured parsing, C++ explicit instantiation declarations such as
+`extern template class Foo<T>;` and `extern template T f<T>(...);` are replaced
+with equal-length spaces. The installed Tree-sitter C++ grammar rejects these
+declarations and can absorb following namespaces/functions into an `ERROR`
+subtree. They emit no executable body, so masking them preserves byte offsets,
+source maps, and CFG semantics while keeping the configured frontend usable.
+CFGs are built exclusively from the configured preprocessed view. Raw parsing
+provides macro, raw-function, and source-origin evidence only; it never supplies
+CFG nodes or graph edges.
+
 **关键约束（防静默错跑）**：源根必须可解析。
 `_resolve_paths` 只在推断出的根目录带有
 `deps/ lib/ src/ .git CMakeLists.txt Makefile meson.build configure setup.py` 之一时才接受它，
@@ -156,100 +207,382 @@ CSA 的 `path_number == 9999`，而桥给 SARIF 渲染的路径不带该值 → 
 （静默，不是报错）。现在桥对 `StepKind.REPORT` 写 `9999`，阶段同时接受
 `event_kind == "report"`；对 CSA 两者恒一致，故第二个判据只可能确认第一个。
 
-### 阶段 2 — 路径分段
+### Stage 2 — Global trace anchoring and executed-code extraction
 
-**做什么**：按报告路径上的控制事件把 `bug_path` 切成 `SegmentInfo`（每段 = 一个函数的连续片段）。
+**What it does**: maps every report event onto the resolved local source tree and
+the Stage 1 SDG/CFG, then treats the finding as one global execution trace rather
+than a collection of independently analysed path segments. The primary result is
+`TraceExecution`.
 
-**报告没有路径时不分段**：`ReportMetadata.path_evidence`（来源是规范模型的
-`PathEvidence`，由适配器给出）为 `"location"` 时，报告只给了"在哪"而没给"怎么走到那"——
-这时**只取报告那一步所在的位置作为唯一的分析单元**，不去遍历路径、不把渲染出来的步骤当成分段边界。
-今天语料里两种读法结果相同（只有报告步时，边界本就只有它），但规则现在写明了：报告是 CodeQL
-那种"位置 + 断言"时，即使它的步骤列表长得像一条路径，也不会被当成路径切分。**矛盾要吵**：
-模型说无路径而事件里却带着 control/call 边界时打 `warning`（模型权威，不许静默二选一）。
-实测 CodeQL 语料 176 个 finding：**49 个 `trace` / 127 个 `location`**，与原始 `codeFlow`
-直方图逐项吻合。这条事实还有第二个消费点：**阶段 10 对无路径报告不作 POC 验证、直接判 UNKNOWN**
-（见 §6 开头）——分段只是第一个要问"报告有没有路径"的阶段，不是最后一个。
+The stage performs three deterministic operations:
 
-**关键约束**：`SegmentInfo` 只带**裸方法名**，所以段的函数归属必须按 **(file, 行区间)** 解析，
-不能按名。按名会撞同名函数（`search` → `IndexPQ::search` 而非 `MultiIndexQuantizer::search`）。
-`CFGCacheSet` 按 `segment.function_file` **按需加载并合并**多个 TU 的 CFG——
-只加载单个 TU 会静默丢段。
+1. `TraceAnchor` records the resolved file, line, function, condition, PDG node
+   IDs, source text, direction, and match status for each report event.
+2. `BranchAnchor` coalesces duplicate report events at the same control point and
+   records whether its reported direction selected a concrete true/false CFG
+   successor.
+3. `ExecutedCodeRegion` walks each relevant function CFG from its entry block,
+   follows the reported branch direction where available, retains both successors
+   for undecided branches, and emits reachable code fragments, reachable source
+   lines, and pruned source lines.
 
-### 阶段 3 — PDG 反向切片
+`executed_fragments` is the branch-sensitive code authority when two branches share
+a source line. `executed_code` is the line-indexed convenience view. A branch
+anchor that cannot be mapped to a CFG edge is never treated as pruned: it is marked
+`control_missing`, `edge_missing`, `undirected`, or `cfg_missing` and contributes
+to `unknown_branches`.
 
-**做什么**：报告事件 → 种子节点 → 沿 SDG 反向切片（跨函数），产出 `SliceMask`：
-**哪些 PDG 节点是"与根因相关"的**。阶段 8 的路径空间压缩完全依赖它。
+**Location-only reports**: when `ReportMetadata.path_evidence == "location"`, no
+execution trace is invented. The result contains no anchors or regions and the
+downstream pipeline preserves its existing UNKNOWN handling.
 
-**关键约束**：切片深度预算**不跨函数累计**——函数内的 `control_dep` 边曾吃掉整条预算，
-导致 `truncated=True`、相关性判定退化为"全保守"、bound 爆炸到 10^25。
-`SliceResult.truncated` 会一路上传，并在阶段 8/9 的"推广"判定上作为 soundness 前置条件。
+**Compatibility boundary**: Stage 3–10 still consume `SegmentInfo` objects. The
+runner therefore derives a temporary legacy projection after constructing the
+global trace. That projection is compatibility plumbing, not the Stage 2 contract.
+`CFGCacheSet.ensure` continues to merge the CFGs of files referenced by that
+projection.
 
-### 阶段 4 — 假设可行性
+### Stage 3 - Critical Branch Extraction
 
-**做什么**：把 CSA 报告每一步自带的假设（`Assuming the condition is true/false`、
-`Value stored to 'x'` 等）翻译成两层约束：
+Stage 3 no longer treats the complete Weiser backward slice as its primary
+result. It first extracts category-specific fault variables from the report,
+then runs a bounded backward dependency closure over the Stage 2 execution
+trace.
 
-- `hard_constraints` — 硬约束（不可违反）
-- `cumulative_state` — 变量→值的状态绑定
+Fault-variable extraction uses the complete evidence chain rather than only the
+final report anchor. It includes `Error Start`, declaration-without-initializer
+events, null-store events, explicit assignments, pass-null call events, and
+allocation/return events. Positional argument errors are resolved first from
+the bound call expression's actual arguments, with source-text recovery used
+only as a fallback.
 
-三层检查：规则层 → LLM 层 → 合并层。产出的 `cumulative_state` 在阶段 9 作为额外的
-`extra_preconditions` 注入选路 prompt。
+`FaultVariable.kind` distinguishes named variables from `call_result` and
+`allocation` expressions. This preserves precise roots for reports such as a
+null return value or a temporary allocation that has no named source variable.
 
-**位置**：跑在分支过滤**之前**（因为阶段 5 要用它作为"已建立状态"的种子）。
+The closure includes:
 
-### 阶段 5 — 分支过滤
+- data and control dependencies in the configured CFG/PDG;
+- caller actual-to-callee formal mappings;
+- call-result and return-value dependencies;
+- member/state flows needed to connect aggregate objects across calls.
 
-**做什么**：对每段从 CFG 抽取**可达**的分支，逐个做 4 层冲突检查：
+Repository-local calls encountered while walking execution regions are expanded
+on demand. Every encountered call site is classified as
+`internal`, `vendored`, or `external`;
+unresolved symbols remain `unknown` rather than being asserted as third-party.
+An internal callee without a CFG/PDG or without an execution region triggers a
+bounded source parse, CFG/PDG merge, FunctionCatalog registration, and a
+conservative `ExpandedCodeRegion`. External and vendored callees are labelled
+but are not expanded.
 
-| 层 | 判据 |
+The construction order is call-site classification and graph expansion first,
+dependency analysis second. Every call node in the initial execution trace and
+every newly expanded region is classified and traversed up to the depth limit;
+expansion is not triggered from the direction in which the backward closure
+happens to walk.
+
+Graph expansion is bounded by `--max-call-depth` (default 3). Expanded regions
+retain all CFG successors because the report has no branch anchors inside those
+newly discovered functions; this is recorded as
+`branch_interpretation=expanded_all_successors`.
+
+Stage 3 stores expanded state as independently addressable shards under
+`cache/graph/v<schema>/projects/<project>/<root-fingerprint>/`:
+
+- `cfg/functions/<short-name>/<function-key>.json.gz` contains one function's
+  configured and raw CFG/PDG inputs and call references;
+- `callgraph/edges/<caller>/<callsite-key>.json.gz` contains one classified
+  call edge, its resolution decision, and confidence;
+- `symbols/<source-snapshot>.json.gz` contains the immutable project symbol
+  index used for bounded callee discovery.
+
+Function and call-site keys include the dependency-sensitive preprocessing
+fingerprint for their source file, source identity, schema version, and call
+signature. The symbol index is keyed by a lightweight project snapshot. A
+source change therefore invalidates only shards whose source or preprocessing
+dependencies changed, rather than rewriting one project-wide graph.
+
+On a cache hit, Stage 3 loads the symbol index once and fetches only the
+function and call-site shards reached by the current execution trace. An
+unchanged report performs no function parsing or call-target resolution and
+writes no graph payload. The `graph_expansion.cache` result exposes
+`sharded-hit` or `sharded-miss` plus per-shard hit, miss, and write counters.
+
+Call-target resolution is syntax- and source-assisted rather than a complete
+C++ frontend. It combines candidate names, formal parameter signatures,
+approximate actual argument types, receiver types, simple function-pointer
+aliases, class inheritance, and a CHA pass for virtual member calls. Ambiguous
+or unsupported dynamic calls remain explicit low-confidence/unknown results
+instead of being forced onto an unrelated internal function.
+
+The resolver supports common cases of:
+
+- overload selection using parameter count and approximate type compatibility;
+- member calls using inferred receiver types;
+- simple function-pointer and member-function-pointer assignments;
+- virtual dispatch through loaded class hierarchies using CHA.
+
+It does not attempt complete template instantiation, `std::function` internals,
+or full overload conversion ranking. Resolved candidates and confidence are
+preserved in each `graph_expansion.call_sites` entry.
+
+Path branches are every reachable control/case node in `TraceExecution`.
+Critical branches are the subset reached by the fault-variable dependency
+closure. The normal result JSON records both counts and all diagnostic reasons,
+so a large branch reduction can be audited rather than inferred.
+
+`CriticalBranchAnalysis` is projected into `SliceMask` and `SliceResult` only
+for downstream compatibility. Path reports no longer fall back to a full
+backward slice when critical extraction is empty; an empty closure is reported
+explicitly. Location-only reports, which have no Stage 2 execution trace, keep
+the legacy slice path.
+
+### Stage 4 - Constraint Sequence Solve
+
+Stage 4 consumes the Stage 2 `TraceExecution` and the Stage 3 critical-branch
+analysis directly. Its primary output is a `ConstraintRepresentation` with
+three linked collections:
+
+- `path_constraints`: every report-derived branch anchor, canonicalized as a
+  deterministic condition and expected direction. Boolean, switch, line-jump,
+  and undirected anchors use the same representation; only anchors with a
+  matched CFG edge are enforceable.
+- `state_transitions`: assignments, declarations, calls, and returns from the
+  executed regions. Each transition records its source node, expression,
+  subject, and the path constraints reached through PDG control dependencies.
+  Transitions with at least one guard are marked `branch_induced`.
+- `relations`: graph edges linking a state transition to its guard
+  (`guarded_by`), linking a branch predicate to the latest preceding state
+  definition it reads (`depends_on_state`), and linking conflicting direction
+  constraints (`contradicts`).
+- `sequence`: a stable execution-order projection combining report event order,
+  executed-region call depth, CFG block order, and node order. The projection
+  also emits `precedes`, `calls`, and `returns_to` relations at callee
+  boundaries. `sequence_complete` means every extracted constraint received a
+  sequence position; it does not erase conservative/undirected branch
+  diagnostics.
+- `conflicts`: incompatible directions reported for the same branch location.
+
+The representation also carries report assumptions together with source-grounded
+facts/effects. Path constraints with simple boolean or relational predicates
+are projected into the legacy hard-constraint list so existing path-selection
+prompts can consume them without a second parser.
+
+`pipeline.stage4_solver` performs one global solve over the ordered sequence.
+Deterministic checks run first. If they do not prove `sat` or `unsat`, one LLM
+solve receives the complete sequence, relations, source facts/effects, and
+project constraints. An LLM `unsat` is accepted only when at least two known
+constraint IDs prove the contradiction and the cited evidence includes both a
+path constraint and a state/source constraint. Missing information remains
+`unknown`.
+
+The unified representation is attached to `Stage4ConstraintAnalysis`, serialized
+under `constraint_analysis.constraint_representation`, and forwarded through
+`SelectionContext` for downstream consumers.
+
+### Stage 5 - Semantic Constraint Recovery
+
+Stage 4 captures constraints that are explicit on the reported execution path.
+Stage 5 first builds a fine-grained
+`BugRelevantSemanticDependencySet`, then recovers source-grounded constraints
+that the report does not print.
+
+The dependency set starts from report anchors, critical branches, and
+bug-relevant variables, then recursively adds:
+
+- definitions and uses connected by PDG data/control dependencies;
+- calls whose actual arguments or results are bug-relevant;
+- callee parameters affected by relevant call arguments;
+- allocation, deallocation, nullification, and release operations;
+- temporal ordering between relevant definitions, calls, lifecycle operations,
+  and branch decisions.
+
+The initial dependency node kinds are `anchor`, `path_branch`,
+`critical_branch`, `dependency_branch`, `dependency`, `definition`, `call`,
+`lifecycle`, `parameter`, and `statement`. Edge kinds include `data_dep`,
+`control_dep`, `call_parameter`, `call_result`, `call_side_effect`,
+`temporal_order`, and `unresolved_call`.
+
+The dependency graph is lowered into a typed `SemanticFactSet`. Initial fact
+kinds are `value_domain`, `numeric_relation`, `nullability`, `implication`,
+`alias`, `memory_effect`, `lifecycle`, `call_contract`, `temporal`, and
+`unresolved_call`. A fact carries its subject, predicate, condition, modality,
+source location, dependency-node IDs, provenance, and confidence.
+
+`SemanticConstraint` objects are lowered from facts rather than directly from
+source text. The initial mapping is:
+
+| Fact | Constraint |
 |---|---|
-| 1 | 规则层：谓词与硬约束字面矛盾 |
-| 2 | LLM 层：语义矛盾 |
-| 3 | CSA postcondition 确认（`ReturnValueMapper`） |
-| 4 | 合并层：与 `established_state` 矛盾 |
+| `value_domain` | `finite_domain` |
+| `numeric_relation` | `numeric_bound` |
+| `nullability` | `nullability` |
+| `implication` | `state_implication` |
+| `alias` | `alias` |
+| `memory_effect` | `function_side_effect` |
+| `lifecycle` | `object_lifecycle` |
+| `temporal` | `temporal_order` |
+| `call_contract` | `call_contract` |
 
-判定三态：**`consistent`**（可行）/ **`contradictory`**（确定不可行）/ **`insufficient`**（证据不足，
-保守保留）。`insufficient` 是**默认态**——绝不因为"没证据"就剪枝。
+LLM assistance is optional and limited to candidate facts at semantic
+boundaries: unresolved calls, external APIs, complex side effects, and implicit
+state relations. Candidate facts must cite supplied case IDs, remain marked
+`provenance=llm_candidate`, and cannot independently establish an FP verdict.
+Use `--no-semantic-llm-candidates` to disable this enrichment.
 
-**结构剪枝 A/B/C**（保守，只做减法）：
+Facts then pass through `semantic_fact_normalization`:
 
-- **(A) 可达性**：按 CFG 从 `entry_block_id` 走 `successors[0]=true / [1]=false`，剪掉段内**未走**的
-  `if` 臂。该顺序是 Clang 约定且**经过验证**（三元表达式实测为 `[then, else]`）。
-  但 A 依赖 CFG block id 与 PDG node `block_id` 的配对，而两者来自**不同 frontend**
-  （clang `-cc1 -analyze` 会插入隐式/临时析构/`do..while` scope 块，PDGBuilder 的 `CFG::buildCFG`
-  默认 `BuildOptions` 不插），所以 id 会整体错位。`_alignment_score` 因此按**内容**比对两套编号
-  （≥5 个块可比且 ≥0.7 一致才启用 A）。faiss 上只有小函数达标，**`read_index` 得 0.17 ⇒ A 实际不生效**，
-  当前由 B/C 承担剪枝。要让 A 生效必须让 block 图从 PDG 侧产出，**不能靠重新信任 id**。
-- **(B) 切片保留**：超出 `shallow_callee_depth`（默认 1）的 callee，只有
-  `slice_mask.pdg_retained_nodes` 保留了它才展开。
-- **(C) 结构护栏**：展开栈（杀掉 `read_index` ↔ `read_ivf_header` 互递归）；`source_root` 之外的 callee
-  不递归（其谓词保留——仍能构成矛盾）；`_MAX_SERIALIZED_DECISIONS` 限制写进结果 JSON 的候选分支数。
+- canonicalize aliases and tracked subjects;
+- reject unsupported kinds, missing evidence, invalid temporal endpoints,
+  unresolved call contracts, and kind-specific payloads that lack their required
+  fields;
+- merge duplicate aliases, side effects, contracts, and definitions;
+- collapse temporal edges into one ordered sequence per function/subject;
+- retain rejected facts and normalization statistics in result JSON.
 
-**leaf-sentinel 契约**（改动会静默打断冲突检查）：未展开的 callee 仍留一个节点，
-`callee_name` 有值、`condition_expr == "→ name()"`、`node_id == "callee_<caller>_<callee>_L<line>"`。
-`shortest_path`、`ConflictChecker`、`branch_relevance._parse_callee`、`_normalize_call_edge` 都读这个形状。
+The complete fact/constraint sets remain available in JSON. The prompt receives
+a compact view that groups lifecycle actions, deduplicates call contracts, and
+summarizes repeated side effects and temporal sequences.
+
+The final Stage 5 result also includes `constraint_index`, a classified lookup
+structure with:
+
+- `report_path`: constraints whose source location belongs to the report trace;
+- `path_dependency`: same-function facts outside the executed lines that define
+  or constrain a report-path value;
+- `interprocedural_context`: caller/callee and expanded-function context;
+- `global`: function/project-level constraints such as call contracts and
+  finite domains that remain applicable independently of one selected path;
+- `candidate`: LLM-proposed facts and constraints.
+
+Every classification records applicability (`conditional`, `unconditional`, or
+`event_specific`), priority, function, line, variables, and fact IDs. Indexes
+exist by scope, function, variable, and kind.
+
+Later path enumeration can request a compact constraint bundle through
+`SemanticConstraintIndex.constraints_for_path()` with the selected
+`{function: source_lines}` map. Path constraints, same-function path
+dependencies, global constraints, optional interprocedural context, and optional
+LLM candidates can be included independently.
+
+The initial version applies no function, node, edge, or constraint-count cap.
+The complete dependency graph and counts are serialized under
+`semantic_constraints.semantic_dependency_set`; facts are serialized under
+`semantic_constraints.semantic_facts`.
+
+Each selected function receives a summary. The initial summary format supports:
+
+| Kind | Summary payload |
+|---|---|
+| `finite_domain` | finite constant set from equality guards or `switch` cases |
+| `numeric_bound` | subject, relational operator, and numeric bound |
+| `nullability` | condition plus the state implied by its true and false arms |
+| `state_implication` | guard condition implying a non-null target state |
+
+Example serialized constraint:
+
+```json
+{
+  "kind": "finite_domain",
+  "subject": "h",
+  "summary": {
+    "domain": ["fourcc(\"rrot\")", "fourcc(\"PCAm\")"],
+    "source": "guards"
+  },
+  "function_name": "faiss::read_VectorTransform",
+  "line": 82
+}
+```
+
+The result is serialized as `semantic_constraints` and rendered once into the
+prompt context consumed by path selection and simulation. Stage 5 does not
+produce a verdict in the initial version.
+
+Implementation: `runner._stage5_semantic_recovery` and
+`pipeline.semantic_constraints`.
+
+### Stage 6 - Critical Path Coverage
+
+Stage 6 reuses Stage 3 critical branches and Stage 5 semantic dependencies and
+constraints. It does not recompute criticality. It derives the Rican
+`Single-True`, `Single-False`, and `Double` cover rules from the bug-relevant
+definition-block set, enumerates the Cartesian product of T/F/N cover groups,
+and rejects only patterns with a concrete structural conflict.
+
+The compact result records exact CFG witnesses. The search state is the product
+of CFG blocks and observed critical-branch outcomes, so dominance, ordering,
+alarm reachability, mutually exclusive paths, and loop outcomes are checked
+together. Finite-domain and numeric semantic constraints prune outcome
+alternatives that have no structurally possible concrete realization.
+`structural_fp` is enabled only when every generated pattern is structurally
+infeasible and the enumeration is complete.
+
+See [`stage6-path-coverage.md`](stage6-path-coverage.md) for the algorithm,
+status vocabulary, metrics, limitations, and command-line examples.
+
+### Stage 7 - Path Selection and Constraint Feasibility
+
+Stage 7 consumes only exact feasible Stage 6 patterns. It orders them with an
+observed-first coverage-greedy policy:
+
+1. prefer the pattern closest to the report's directed branch outcomes;
+2. prefer unseen `(critical_branch, outcome)` pairs;
+3. among equal coverage gains, prefer the greatest branch-profile distance from
+   already selected paths;
+4. penalize loop-sensitive paths and paths carrying larger constraint bundles.
+
+Each selected path contributes:
+
+- the concrete branch outcomes and CFG block sequence;
+- report execution source plus the selected exact CFG source;
+- one path constraint per critical branch decision;
+- Stage 5 path/global semantic constraints filtered to the selected functions
+  and variables.
+
+The deterministic solver first checks equality/disequality conflicts,
+finite-domain exhaustion, constant assignments, aliases, numeric intervals, and
+propagated return-value contracts. Only unresolved paths are sent to one
+dedicated LLM solver call. The LLM is asked for strict JSON (`sat`, `unsat`, or
+`unknown`), bug reachability, a witness, cited constraint IDs, and missing
+information.
+
+The report verdict is:
+
+- `TP` when a solved result proves a feasible path that reaches the reported
+  bug and the report contains a walkable path;
+- `FP` when Stage 6 is a structural FP, or when every exact feasible path has
+  been conclusively shown infeasible/unable to reach the bug;
+- `UNKNOWN` when an explicitly configured selection budget leaves paths
+  unexamined, solver evidence is unresolved, coverage was truncated, or a
+  bug-capable path cannot be certified against a report that only provides a
+  location.
+
+See [`stage7-path-selection.md`](stage7-path-selection.md).
 
 ---
 
-## 3. "枚举前返回 FP"的出口
+## 3. Pre-enumeration FP exits
 
-这三条是本方法**最便宜也最可靠**的 FP 结论：在路径选择与 POC 之前就返回，
-不枚举那个可能上亿的路径空间。阶段 6 的两条（6a/6b）是**纯确定性**的
-（不需要模型，只需报告 + 源码），阶段 7 需要一次 LLM 调用。
+These exits avoid path-space enumeration and POC generation. Stage 4 owns two
+deterministic checks: a report-path contradiction check and a fatal-guard
+entry-state check.
 
-### 阶段 6a — 报告路径自相矛盾（确定性，无 LLM）
+### Stage 4 - Report-path condition contradiction
 
-**原理**：CSA 每一步只印方向（`Assuming the condition is true/false`），**不印值**；
-条件的**文本**只存在于 CFG/PDG 分支树里（按源码行索引）。把
-「报告声称的方向」与「该行的条件文本」按 (行, 列) 配对成 **(条件, 方向)**，若**同一条件**在
-报告**自己的路径**上被判成**两个方向**，且其间无写入 ⇒ 没有任何输入能实现该路径 ⇒ **FP**。
+CSA records a direction for each branch step but does not print the condition's
+value. Stage 2 resolves that report step to source, function, line, condition
+text, and direction; Stage 4 stores the result as a `PathConstraint`. If the same
+normalized condition is asserted in opposite directions at different lines of
+the same function, with no intervening write or call, no input can realize the
+reported path.
 
 **为什么 CSA 自己推不出来**：当操作数来自**跨 TU 的函数**时（如 `fourcc` 在
 `faiss/impl/io.cpp`），两次调用结果对求解器是**独立的自由符号**，无法互相约束。
 
 **为什么既有三层一致性检查都看不见**（这是当初它漏掉的原因）：
 报告步骤文本不含值 ⇒ `_check_constraint_conflict` 无从比较；
-4 层 `ConflictChecker` **从不比较分支与分支**；LLM 合并检查判的是**被选中的组合**，不是报告路径。
+已删除的 branch filter **从不比较分支与分支**；LLM 合并检查判的是**被选中的组合**，不是报告路径。
 
 **实测**（faiss 13 份报告只命中 2 份，都是 ground-truth FP）：
 - `read_index`-484-1：`h == fourcc("IHNs")` 在 L901 判 **FALSE**（事件 #77）、在 L908 判 **TRUE**（事件 #84）；`h` 只在 L506 被写过。
@@ -264,11 +597,12 @@ TP 的 `clone_index` 与其余十份 FP 均不命中。
 3. 其间**无写入**——源码扫描 *与* 报告自身的 `stored to 'x'` 事件都要干净；源码不可读 ⇒ 不产生 claim；
 4. 其间**无 call step**——未建模的调用会把全局量重建成新符号（递归是特例），
    故**任何** call step 都否决该配对；
-5. 行内配对必须**无歧义**（该行的 PDG 节点数必须等于报告该行的步数；
-   `||` 短路产生**少于**节点的步数 ⇒ 计数不符 ⇒ 跳过）。
+5. Only enforceable boolean `PathConstraint` records participate. Undirected,
+   switch, jump, and CFG-unavailable constraints are excluded.
 
-**出口**：`verdict="FP"`，结果 JSON 带 `report_self_contradiction` 块（条件、变量、两处出现各自的
-行/方向/事件号），**无 `poc_result`**，在阶段 8 之前返回。
+**Exit**: `verdict="FP"` with `verdict_step` using the Stage 4 label. The result
+JSON carries a `report_self_contradiction` block with the condition, variables,
+lines, directions, and event numbers, and returns before Stage 5.
 
 #### 条件同一性的两段历史（均已修，已实测）
 
@@ -295,9 +629,9 @@ protobuf 21 份的批次实验里曾出现 **5 次命中没有一次建立在有
 faiss 4 份不变——484-1 / 484-2 各 1 处（claims 55 / 56），`fourcc_inv_printable-5-1` 与
 `clone_index-2-1` 各 0 处。任何后续改动都必须让这两组数字保持不变。
 
-### 阶段 6b — 入口状态制造：穿过必然终止的检查（确定性，无 LLM）
+### Stage 4 - Fatal-guard entry-state check
 
-`entry_state.detect_fabricated_entry_state`，与 6 共用一个早返回出口。
+`entry_state.detect_fabricated_entry_state` is a Stage 4 deterministic check.
 
 **原理**：报告的**第一步**是 `Assuming pointer value is null`——CSA 把该函数当成自己的入口，
 假设形参进来就是 null。若**该函数自己的函数体**在这条解引用之前带一个**无条件编译**的致命检查
@@ -315,8 +649,8 @@ faiss 4 份不变——484-1 / 484-2 各 1 处（claims 55 / 56），`fourcc_inv
   被 stub 的库函数、丢掉了 override 的子类）。当被标记的函数**本身就是一个公开 API**（absl 的
   `SimpleAtob`）时，POC 直接调用它正是提示词要求做的，一条规则都不匹配；而提示词里既没有调用方
   证据、也没有被调函数的函数体，审计**没有证据**说明这个 null 无法到达。
-- `CHECK` 家族的**宏内部**不是 CFG/PDG 能比较的分支条件（它展开成一条**语句**，不是谓词对），
-  所以阶段 6 的同条件反向检测也看不见。
+- The internals of a `CHECK` family macro are not the ordinary predicate
+  comparison used by the report-path contradiction check.
 
 **六道 soundness 护栏（全部 fail-closed，缺一即不判定）**：
 
@@ -344,29 +678,11 @@ faiss 4 份不变——484-1 / 484-2 各 1 处（claims 55 / 56），`fourcc_inv
 `numbers.cc:109`，1.0 秒内）；faiss 13 / aria2 11 / folly 8 份**全部 0 命中**（含最尖锐的回归样本
 `clone_index`——那里的 null 来自真实调用方的数据通路，按用户定标属 TP，不得命中）。
 
-### 阶段 7 — 语义有限域冲突（LLM，枚举前）
-
-**原理**：CSA（以及工具自己的约束模型）会把某些变量当成可任意取值，而源码其实把它钉在一个很小的常量集上
-（典型：文件头判别符 `h` 与跨 TU 的常量工厂 `fourcc("...")` 比较）。
-**domain supplement**（`extract_domain_facts`）先扫出这类
-"guard-pinned / 有限域"变量（被 guard 钉住、折叠出有限个常量），作为**建议性事实文本**
-注入选路 prompt 与模拟器 prompt（Phase 1，仅建议性质）。
-
-**`semantic_fp_reason`**（Phase 2，决定性）：在**枚举之前**单发一次 LLM 调用，问：
-报告路径是否把某个有限域变量逼进了自相矛盾（例如：只有 `h ∈ S` 才被允许进入解引用区域，
-而所有会给指针赋值的 dispatch 臂都取了 FALSE ⇒ 指针恒为 null）。
-判定为是 ⇒ **FP**，在路径选择前返回（`semantic_feasibility.decisive_fp`）。
-
-**保守性**：单次调用；任何异常或非决定性回答都不判定，继续走正常流程——闸门永不致命。
-
-**实测**：`read_VectorTransform` 由 UNKNOWN → 决定性 FP；反例安全性由 `operator=`（TP）与
-leak `484-2`（FP）保持不翻转来验证。
-
 ---
 
 ## 4. 阶段 8 — 路径空间收集与压缩（纯确定性）
 
-**做什么**：把阶段 5 产出的每段可行候选求**整路径叉积**得到 `whole_path_bound`，
+**做什么**：把各段候选求**整路径叉积**得到 `whole_path_bound`，
 然后逐层压缩：
 
 1. **`classify_branch_relevance`** — 用 SDG 切片把每个枚举分支标成
@@ -458,9 +774,11 @@ makes the whole combination infeasible before POC generation.
 `poc_<stem>.cpp`，直接 `verdict=UNKNOWN`，`verdict_step` 用 `报告未给出路径`（与
 `遍历超限` **刻意区分**：那条的含义是探索预算耗尽，语义不同，摘要工具按关键词取值）。
 
-**为什么这样不丢任何 sound 结论**：能**不依赖报告路径**下结论的阶段都已经跑过了——阶段 6/7，
-以及阶段 9 的"真·冲突式不可行 → FP"。方向是不对称的：**FP 说的是"可达性被证伪"，不需要自己的
-路径；TP 才是关于某条路径的断言**。
+**Why this drops no sound conclusion**: the path-independent checks have already
+run in Stage 4, and Stage 5 has supplied semantic context to later selection.
+Stage 9 then performs its true conflict-driven infeasibility analysis. FP proves
+that a claimed path is unrealizable; TP asserts that a particular path is
+realizable.
 
 对阶段 9 交来的每一条可行 `selections` 跑一遍（`_verify_path`）：
 
@@ -496,7 +814,7 @@ makes the whole combination infeasible before POC generation.
 **leak 层**：内存泄漏类报告额外走一条 `leak_chain`（alloc → abandon → unowned）判定层，
 **仅损坏输入才能触发的泄漏判 FP**。
 
-#### "POC 自造前提"缺陷与四层修复（阶段 6b 的由来）
+#### "POC-manufactured precondition" defect and four-layer fix
 
 阶段 10 原来问的是**"有没有代码能让 CSA 的前提出现在那里？"**，而不是**"真实调用方能到达这里吗？"**——
 于是**POC 自己把病理入口值传进去**也算"触发"。protobuf 的 `numbers.cc-SimpleAtob-{11,5}-1`
@@ -506,7 +824,7 @@ makes the whole combination infeasible before POC generation.
 
 | 层 | 位置 | 做什么 |
 |---|---|---|
-| F1 | 阶段 6b（`entry_state.py`） | **确定性**判定：入口 null 假设 + 报告自己穿过必然终止的检查 ⇒ 枚举前 FP |
+| F1 | Stage 4 (`entry_state.py`) | Deterministic check: a null entry assumption that continues past an always-terminating guard returns FP before enumeration. |
 | F2 | `source_context.extract_callee_sources` | 把报告 `Calling 'X'` 事件的**真实函数体**同时喂给 10c 生成器与 10d 审计器（原来两边都只看到 bug 文件，`time.cc` 等**异名文件**里的被调函数对审计器不可见——这正是"输出参数未写入"的错误断言得以存活的原因） |
 | F3 | `prompts/templates.py` | 生成提示词新增禁用捷径 (e)（按**取值来源**判：不能靠"自造入口状态"让前提成立）；规则 9 改为把 `// POC_UNREACHABLE: <理由>` 写在**首行**；模拟提示词新增"入口状态制造"条款与**调用结果的 ASSUMPTION** 条款（报告假设某次调用"返回但未写输出参数"时必须对照真实函数体验证） |
 | F4 | `poc.simulation._is_manufactured_trigger` | The audit emits `bug_value_source` and distinguishes `report_path_argument` from `poc_argument`. A null literal explicitly initialized in the reported path is validated deterministically against the report events and cannot be reclassified as POC invention. Only a trigger absent from the report path and supplied solely by the POC may flip TP to FP. |
@@ -523,7 +841,7 @@ makes the whole combination infeasible before POC generation.
 
 | verdict | 可由哪些阶段得出 |
 |---|---|
-| **FP** | 阶段 6a（报告自相矛盾）、阶段 6b（入口状态制造）、阶段 7（语义有限域冲突）、阶段 10d（`bug_value_source == poc_argument`, `triggered=true`, and the trigger is absent from the report path）、阶段 9（真·冲突式不可行）、阶段 9 的四条推广（压缩/结构性/leak 一致性/探索聚合） |
+| **FP** | Stage 4 (report-path contradiction / fatal-guard entry state / global UNSAT), Stage 9 conflict-driven infeasibility and its generalizations, and Stage 10d manufactured POC arguments |
 | **TP** | 阶段 9：模拟执行判定触发 bug；leak 层一致判 TP；验证出错时保留为 TP（未证实） |
 | **UNKNOWN** | 阶段 9 聚合：巨大空间的有界采样、探索中存在 unresolved |
 
@@ -533,13 +851,10 @@ makes the whole combination infeasible before POC generation.
 
 1. **无模式开关**。冲突驱动选路是唯一的选路机制，POC 验证恒开。历史上的
    `--verify`/`--no-verify`/`--v2`/`FP_USE_CONFLICT_LEARNING` 全部已删——不要再加。
-2. **阶段 5 的 `insufficient` 是默认保守态**，不是"不可行"。
-3. **A/B/C 是只做减法的保守规则**；A 的 block id 配对必须靠 `_alignment_score` 的内容比对，
-   不许重新信任 id；`_MIN_ALIGNED_BLOCKS=5` / `_MIN_ALIGNMENT=0.7` 未达标即停用 A。
-4. **leaf-sentinel 契约**（`condition_expr == "→ name()"` + `node_id == "callee_<caller>_<callee>_L<line>"`）
-   被四处消费者依赖；gated callee 无谓词无调用时**不发节点**，所以门控只能删节点、不能加。
-5. **单路径 FP 永不单独定案**；FP 必须来自"冲突式不可行"或"全空间穷尽/推广"。
-6. **模拟审计**：稀疏格式 + `steps_checked` 必须等于渲染步数；`parse_degraded` ⇒ 重生成、
+2. Stage 5 is Semantic Constraint Recovery. It enriches prompts and does not
+   directly set a report verdict.
+3. **单路径 FP 永不单独定案**；FP 必须来自"冲突式不可行"或"全空间穷尽/推广"。
+4. **模拟审计**：稀疏格式 + `steps_checked` 必须等于渲染步数；`parse_degraded` ⇒ 重生成、
    退化为 UNRESOLVED，**绝不翻 FP**。
 7. **渲染上限**（`_MAX_RENDERED_DECISIONS`/`_MAX_RENDERED_STATE_CHARS`、
    `path_space._MAX_SERIALIZED_DECISIONS`）不可移除——真实路径空间可达数万分支/段，
@@ -550,9 +865,9 @@ makes the whole combination infeasible before POC generation.
 9. **阶段 1 的路径解析必须 fail-fast**：绝不替换成别的 project（见阶段 1 的历史事故）。
 10. **产物存全量、只在渲染时截断**。`pdg_<project>.json` 里的 `expression` 是完整文本
     （v1.3 起不再有 117 字符 cap）；需要短文本的消费者——prompt、结果 JSON——必须在**渲染**
-    时截断，绝不靠存一份被截断的产物。反例就是阶段 6 的那次误判：截断把 gtest 断言宏的五条
+    时截断，绝不靠存一份被截断的产物。反例就是 Stage 4 曾出现的那次误判：截断把 gtest 断言宏的五条
     不同 `EXPECT_EQ` 压成同一段文本，"同一条件"于是被凭空建立。
-11. **阶段 6b 的致命检查家族只收无条件编译的**：`assert`/`DCHECK`/`FAISS_ASSERT` 在 NDEBUG 下
+11. **Stage 4 的致命检查家族只收无条件编译的**：`assert`/`DCHECK`/`FAISS_ASSERT` 在 NDEBUG 下
     被编译掉（那正是 CSA 的 null 得以存活的原因），据其判 FP 不成立——不要再往里加；
     `CHECK_EQ` 这类**双操作数**形式也故意不判（首实参表达不了"要求非 null"）。
     **调用点扫描永远只是旁证**（写进 reason），"树内无调用方"单独不足以判 FP，也不许升级成独立判据
@@ -575,7 +890,7 @@ makes the whole combination infeasible before POC generation.
     `rivals`/`is_ambiguous` 判断；**绝不再自建第二套解析**（构建侧曾因缺 `relative` 一级而只能靠
     文件名猜 SARIF 的文件）。
 15b. **交给 LLM 或闸门的项目代码也只从代码模型读**（`report-frontend.md` §7.3）：报告模型是
-    **索引**（哪个文件、哪几行），代码模型是**唯一读者**（那是什么代码）。阶段 2/6a/6b/8/9/10 的
+    **索引**（哪个文件、哪几行），代码模型是**唯一读者**（那是什么代码）。Stage 2/4/8/9/10 的
     每一处取码都已收敛（`code_model_of(parsed)` → `model.resolve`/`lines`/`snippet`/
     `function_body`）。**三处声明式例外**：`entry_state.scan_call_sites`（全树找调用点，结果只是
     旁证）、`cfg_feasibility._build_class_to_file_map`（只探测存在性、不读码，放宽会改变分段）、
@@ -590,33 +905,28 @@ makes the whole combination infeasible before POC generation.
 17. **报告没有路径 ⇒ 不作 POC 验证 ⇒ UNKNOWN**（`_no_path_verdict`）。方向是不对称的：
     FP 是"可达性被证伪"、不需要自己的路径，TP 才是关于某条路径的断言；而阶段 9 总能自己造出
     一条可行路径，那条路径的 POC 过不了"对照报告路径"这道仪器（对照物不存在，必然空过）。
-    所以无路径报告可以停在阶段 6/7 或阶段 9 的冲突式 FP，但**绝不能成 TP**。
+    所以无路径报告可以停在 Stage 4/7 或 Stage 9 的冲突式 FP，但**绝不能成 TP**。
     这条 UNKNOWN 的 `verdict_step` 关键词是 `报告未给出路径`，**与 `遍历超限` 区分**。
 
 ---
 
 ## 9. 复现与回归工具
 
-`tools/` 下的四个脚本（原在 `output/`）。三个确定性工具是**从 `run_path_selection` 的命名空间**
-导入 `_resolve_paths`/`parse_report`/`segment_path` 这些名字的（实现搬进 `pipeline/` 后由脚本的兼容
-再导出提供，`tests/test_analysis/test_pipeline_shim.py` 把这份别名表钉成契约）——**别把那段再导出
-当死代码删掉**，仓库内部没有别的地方 import 它，删了只有这三个工具会静默失败：
+Compatibility exports from `run_path_selection` remain part of the public
+tooling surface. `tests/test_analysis/test_pipeline_shim.py` pins that contract.
 
 | 脚本 | 用途 |
 |---|---|
-| `tools/replay_steps1to6.py` | 重放确定性阶段 1–6（无 LLM），打印每段的 fn/file/CFG key/分支数。**每份报告新建 `CFGCacheSet`**，避免一份报告的 TU 影响另一份。 |
-| `tools/abc_compare.py` | 同一批报告跑两遍（A/B/C 关 vs 开），对比每段节点/分支数与整路径 bound。 |
-| `tools/probe_report_consistency.py` | 确定性阶段 1–6 + **阶段 6 的两条闸门**（6b 入口状态制造 + 6a 矛盾检测），打印入口状态判定、claim 直方图与每处矛盾。6b 只读报告与源码，故不依赖 PDG/CFG cache。 |
-| `tools/summarize_faiss_eval.py` | 汇总 `output/` 下的结果 JSON，按 ground truth 打分。 |
+| `tools/audit_stage1_3.py` | Runs the deterministic Stage 1-3 audit and records anchor/source coverage. |
+| `tools/audit_semantic_constraints.py` | Runs deterministic Stages 1-5 and records function summaries plus typed semantic constraints without an LLM solve. |
+| `tools/summarize_faiss_eval.py` | Summarizes result JSON files and scores them against ground truth. |
 
 **回归集**：`484-2`、`484-1`、`clone_index`（必须保持 2 段 / 4 分支 / bound 16）、
 `fourcc`、`IndexFastScan`、`read_VectorTransform`、`test_merge`。
 
 ```bash
 python3 -m pytest tests/ -q
-python3 tools/probe_report_consistency.py <484-1> <484-2> <fourcc> <clone_index>
-python3 tools/replay_steps1to6.py <回归集>
-python3 tools/abc_compare.py      <回归集>
+python3 tools/audit_stage1_3.py
 ```
 
 **报告前端自查**（不需要 API key）：
@@ -631,14 +941,14 @@ python3 run_pipeline.py --list-findings --report x.sarif # 一份文档里的 fi
 `callees` / 对齐比 / `problems` / host TU。前端重构后的实测：faiss(13) / folly(8) / aria2(11) /
 protobuf(21) 共 53 份报告**全部 0 处变化、TU 集完全相同**（见 `report-frontend.md` §9）。
 
-**阶段 6 的两条基线**（v1.3 产物上实测，任何改动都必须让它们保持不变）：
+**Stage 4 report-path contradiction baseline**:
 
 | 语料 | 期望 |
 |---|---|
 | faiss 4 份 | `484-1` / `484-2` 各 **1** 处矛盾（claims 55 / 56），`fourcc_inv_printable-5-1` / `clone_index-2-1` 各 **0** |
 | protobuf 21 份 | **全部 0**（含曾误报的 `subprocess.cc-Start-{28,31,58}-1` 与 `time_test.cc-CmpHelperEQ-1-1`） |
 
-**阶段 6b 基线**（不需要 `--project` 的 PDG 数据也能跑；同一 `probe` 输出里的 `entry-state` 段）：
+**Stage 4 fatal-guard entry-state baseline**:
 
 | 语料 | 期望 |
 |---|---|

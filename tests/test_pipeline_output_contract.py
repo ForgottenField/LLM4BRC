@@ -35,6 +35,52 @@ def test_batch_summary_persists_unknown_count(tmp_path, monkeypatch) -> None:
     assert summary["fp"] == 0
 
 
+def test_batch_uses_stage1_7_processor_and_aggregates_llm_usage(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    ref = ReportRef(tmp_path / "report-x.html")
+
+    def fake_stage1_7(args, report_ref):
+        del args
+        return {
+            "report": report_ref.path.name,
+            "project": "demo",
+            "bug_type": "demo-rule",
+            "verdict": "FP",
+            "verdict_step": "Step 7",
+            "verdict_reason": "all paths infeasible",
+            "total_elapsed_sec": 0.2,
+            "path_space": {
+                "total_feasible_candidates": 4,
+                "whole_path_bound": 8,
+            },
+            "llm_usage": {
+                "call_count": 2,
+                "prompt_tokens": 30,
+                "completion_tokens": 10,
+                "total_tokens": 40,
+            },
+            "monitoring": {
+                "stage_totals_ms": {"1": 1.0, "7": 2.0},
+            },
+        }
+
+    monkeypatch.setattr(
+        "pipeline.stage1_7.process_report_stage1_7",
+        fake_stage1_7,
+    )
+    summary_path = tmp_path / "batch_summary.json"
+    summary = batch.run_batch(SimpleNamespace(
+        batch_summary=str(summary_path),
+        pipeline_version="stage1-7",
+    ), [ref])
+
+    assert summary["fp"] == 1
+    assert summary["llm"]["total_tokens"] == 40
+    assert summary["results"][0]["stage_totals_ms"]["7"] == 2.0
+
+
 def test_results_layout_separates_reports_pocs_and_metadata(tmp_path) -> None:
     layout = create_results_layout(tmp_path / "results", "aria2")
     args = SimpleNamespace(output=None, batch_summary=None)

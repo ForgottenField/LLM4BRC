@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""End-to-end path selection pipeline — the CLI entry point.
+"""Integrated Stage 1-7 analysis pipeline — the CLI entry point.
 
-Runs the complete deterministic pipeline (PDG slicing, CFG branch extraction,
-conflict checking) followed by the segment-by-segment path selection algorithm.
-Everything runs by default — there are no mode switches to pass:
+The default execution path runs report parsing, project assembly, trace
+anchoring, critical-branch extraction, constraint solving, semantic recovery,
+critical-path coverage, and Stage 7 path feasibility. Every report result
+contains per-stage timing and LLM token accounting.
 
-- Path selection is conflict-driven reselection (the only mechanism; the legacy
-  retry path is gone).
-- After a TP verdict the POC is generated, LLM-audited and simulated, and the
-  feedback loop can settle the verdict as FP or UNKNOWN.
+The former Stage 8-10 implementation remains available with
+``--legacy-stage8-10`` while its consumers are migrated.
 
 **This file is only the runner.**  The implementation lives in
 ``pipeline`` (see that package's ``__init__`` for the
@@ -63,9 +62,19 @@ from graph.cfg.cache import CFGCacheSet  # noqa: F401
 from graph.cfg.feasibility import resolve_source_file_for_cfg  # noqa: F401
 from path.seeds import build_dense_path_annotations  # noqa: F401
 from llm_client.config import PROVIDER_SPECS, provider_spec
-from llm_client.credentials import DEFAULT_API_KEY_FILE, load_api_key
+from llm_client.credentials import DEFAULT_API_KEY_FILE, load_provider_config
 from report_frontend import ReportFrontend, ReportRef  # noqa: F401
 from report_frontend.adapters.base import describe_adapters_table
+from tree_sitter_backend import (
+    clear_graph_cache,
+    clear_preprocess_cache,
+    configure_graph_cache,
+    configure_preprocess_cache,
+    get_graph_cache,
+    get_preprocess_cache,
+    graph_cache_stats,
+    preprocess_cache_stats,
+)
 
 from pipeline import (  # noqa: F401
     code_model_report,
@@ -75,6 +84,8 @@ from pipeline import (  # noqa: F401
 )
 from pipeline import (
     collect_reports,
+    CompileCommandsError,
+    ensure_compile_commands,
     is_report_file,
     run_batch,
 )
@@ -95,7 +106,6 @@ from pipeline import (  # noqa: F401
     infer_entry_function,
     build_slice_mask,
     parse_report,
-    run_branch_filter,
     segment_path,
 )
 from pipeline.results import (
@@ -119,8 +129,9 @@ _infer_entry_function = infer_entry_function
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            "End-to-end path selection pipeline (segmentation + branch filter + path "
-            "selection). Single --report, or batch-scan a project's reports dir with "
+            "Integrated Stage 1-7 analyzer (trace anchoring, constraints, "
+            "semantic recovery, path coverage, and feasibility). Single --report, or "
+            "batch-scan a project's reports dir with "
             "--project / --projects-dir, or an arbitrary directory with --scan-dir."
         ),
     )
@@ -185,6 +196,11 @@ def main():
                         help="LLM provider (default: deepseek).")
     parser.add_argument("--model", default=None,
                         help="Provider model override; defaults are provider-specific.")
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help="Provider API base URL override; config/api_key.json is used otherwise.",
+    )
     parser.add_argument("--llm-timeout", type=float, default=120.0,
                         help="Per-request LLM timeout in seconds (default: 120).")
     parser.add_argument("--results-root", default=None,
@@ -197,13 +213,176 @@ def main():
     parser.add_argument("--lite-graph-timeout", type=float, default=30.0,
                         help="Timeout in seconds for one isolated Tree-sitter "
                              "graph build (default: 30).")
+    parser.add_argument("--max-call-depth", type=int, default=3,
+                        help="Maximum on-demand callee expansion depth during "
+                             "Stage 3 (default: 3).")
+    parser.add_argument(
+        "--legacy-stage8-10",
+        action="store_true",
+        help="Run the transitional Stage 8-10 implementation instead of the "
+             "default integrated Stage 1-7 flow.",
+    )
+    parser.add_argument("--max-patterns", type=int, default=200_000,
+                        help="Maximum Stage 6 path patterns to materialize.")
+    parser.add_argument("--max-graph-states", type=int, default=200_000,
+                        help="Maximum Stage 6 CFG branch-state states.")
+    parser.add_argument(
+        "--stage7-max-paths",
+        type=int,
+        default=0,
+        help=(
+            "Maximum exact paths selected by Stage 7; 0 explores the "
+            "materialized feasible path space exhaustively."
+        ),
+    )
+    parser.add_argument("--stage7-votes", type=int, default=1,
+                        help="Deprecated compatibility option; Stage 7 now uses "
+                             "one dedicated solver call per selected path.")
+    parser.add_argument("--stage7-source-lines", type=int, default=60,
+                        help="Maximum source lines per function in a Stage 7 prompt.")
+    parser.add_argument("--stage7-semantic-limit", type=int, default=32,
+                        help="Maximum semantic constraints included per Stage 7 path.")
+    parser.add_argument("--stage7-select-only", action="store_true",
+                        help="Build the Stage 7 selection plan without LLM solving.")
+    parser.add_argument(
+        "--no-unsat-core-reuse",
+        action="store_true",
+        help="Disable reuse of previously proven deterministic unsat cores.",
+    )
+    parser.add_argument(
+        "--stage4-llm-votes",
+        type=int,
+        default=1,
+        help="Stage 4 LLM solver calls (default: 1).",
+    )
+    parser.add_argument(
+        "--semantic-llm-candidates",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Ask the configured LLM for candidate Stage 5 facts on unresolved "
+             "calls, external APIs, and complex side effects.",
+    )
     parser.add_argument(
         "--compile-commands",
         default=None,
-        help="Compilation database for Tree-sitter preprocessing. Defaults to "
-             "<source-root>/compile_commands.json.",
+        help="Explicit compilation database. Otherwise the project root and its "
+             "subdirectories are scanned before automatic generation.",
+    )
+    parser.add_argument(
+        "--no-auto-compile-commands",
+        action="store_true",
+        help="Require a manually supplied compile_commands.json instead of "
+             "reconstructing one from report evidence.",
+    )
+    parser.add_argument(
+        "--no-preprocess-cache",
+        action="store_true",
+        help="Disable the persistent compiler-preprocessing cache.",
+    )
+    parser.add_argument(
+        "--preprocess-cache-dir",
+        default=None,
+        help="Cache root for compiler-preprocessed sources. Defaults to "
+             "<repo>/cache/preprocess/v1.",
+    )
+    parser.add_argument(
+        "--preprocess-cache-max-gb",
+        type=float,
+        default=20.0,
+        help="Maximum preprocessing cache size in GB (default: 20).",
+    )
+    parser.add_argument(
+        "--preprocess-cache-max-age-days",
+        type=float,
+        default=30.0,
+        help="Maximum preprocessing cache age in days (default: 30).",
+    )
+    parser.add_argument(
+        "--clear-preprocess-cache",
+        action="store_true",
+        help="Delete the preprocessing cache and exit.",
+    )
+    parser.add_argument(
+        "--no-graph-cache",
+        action="store_true",
+        help="Disable persistent Tree-sitter graph and call-graph caching.",
+    )
+    parser.add_argument(
+        "--graph-cache-dir",
+        default=None,
+        help="Base cache directory for graph artifacts. Defaults to "
+             "<repo>/cache/graph/v1.",
+    )
+    parser.add_argument(
+        "--graph-cache-max-gb",
+        type=float,
+        default=20.0,
+        help="Maximum graph cache size in GB (default: 20).",
+    )
+    parser.add_argument(
+        "--graph-cache-max-age-days",
+        type=float,
+        default=30.0,
+        help="Maximum graph cache age in days (default: 30).",
+    )
+    parser.add_argument(
+        "--clear-graph-cache",
+        action="store_true",
+        help="Delete the graph cache and exit.",
+    )
+    parser.add_argument(
+        "--list-graph-cache",
+        action="store_true",
+        help="Print cached graph entries and exit.",
+    )
+    parser.add_argument(
+        "--graph-cache-project",
+        default=None,
+        help="Project source root used to filter --list-graph-cache.",
     )
     args = parser.parse_args()
+    args.stage7_votes = 1
+    args.unsat_core_reuse = not args.no_unsat_core_reuse
+    args.pipeline_version = (
+        "legacy-stage8-10" if args.legacy_stage8_10 else "stage1-7"
+    )
+
+    configure_preprocess_cache(
+        enabled=not args.no_preprocess_cache,
+        cache_dir=args.preprocess_cache_dir,
+        max_gb=args.preprocess_cache_max_gb,
+        max_age_days=args.preprocess_cache_max_age_days,
+    )
+    cache_settings = get_preprocess_cache().settings
+    configure_graph_cache(
+        enabled=not args.no_graph_cache,
+        cache_dir=args.graph_cache_dir,
+        max_gb=args.graph_cache_max_gb,
+        max_age_days=args.graph_cache_max_age_days,
+    )
+    graph_cache_settings = get_graph_cache().settings
+    if args.clear_preprocess_cache:
+        clear_preprocess_cache()
+        print("Preprocessing cache cleared.")
+        sys.exit(0)
+    if args.clear_graph_cache:
+        clear_graph_cache()
+        print("Graph cache cleared.")
+        sys.exit(0)
+    if args.list_graph_cache:
+        entries = get_graph_cache().list_entries(args.graph_cache_project)
+        if not entries:
+            print("Graph cache is empty.")
+        for entry in entries:
+            project = entry.get("project") or {}
+            print(
+                f"{project.get('name', '?')} "
+                f"{project.get('root_fingerprint', '?')} "
+                f"{entry.get('kind', '?')} "
+                f"{entry.get('key', '?')} "
+                f"{entry.get('payload_bytes', 0)} bytes"
+            )
+        sys.exit(0)
 
     if args.list_formats:
         print(describe_adapters_table())
@@ -244,7 +423,20 @@ def main():
         "project": project_hint,
         "provider": args.provider,
         "model": args.model or provider_spec(args.provider).default_model,
+        "pipeline_version": args.pipeline_version,
         "report_count": len(reports),
+        "preprocess_cache": {
+            "enabled": not args.no_preprocess_cache,
+            "directory": str(cache_settings.root),
+            "max_gb": args.preprocess_cache_max_gb,
+            "max_age_days": args.preprocess_cache_max_age_days,
+        },
+        "graph_cache": {
+            "enabled": not args.no_graph_cache,
+            "directory": str(graph_cache_settings.root),
+            "max_gb": args.graph_cache_max_gb,
+            "max_age_days": args.graph_cache_max_age_days,
+        },
         "reports": [ref.key for ref in reports],
         "results": {
             "project_dir": str(layout.project_dir),
@@ -258,7 +450,10 @@ def main():
 
     spec = provider_spec(args.provider)
     try:
-        api_key = load_api_key(args.provider, args.api_key_file)
+        provider_config = load_provider_config(
+            args.provider,
+            args.api_key_file,
+        )
     except Exception as exc:
         manifest.update({
             "status": "blocked",
@@ -272,14 +467,25 @@ def main():
             file=sys.stderr,
         )
         sys.exit(1)
-    args.api_key = api_key
-    logger.info("Using LLM provider: %s", spec.name)
+    args.api_key = provider_config.api_key
+    args.model = args.model or provider_config.model or spec.default_model
+    args.base_url = args.base_url or provider_config.base_url
+    manifest["model"] = args.model
+    manifest["base_url_configured"] = bool(args.base_url)
+    write_manifest(layout, manifest)
+    logger.info(
+        "Using LLM provider: %s model=%s base_url_configured=%s",
+        spec.name,
+        args.model,
+        bool(args.base_url),
+    )
 
     # Fail fast: resolve every report's source root / PDG *before* the first LLM
     # call.  Otherwise a misinvocation is either silently analysed against the
     # wrong project (the removed fallback) or reported as a per-report ERROR row
     # only after tens of minutes of unrelated work.
     source_roots: set[Path] = set()
+    reports_by_root: dict[Path, list[ReportRef]] = {}
     for rp in reports:
         try:
             _, _, pdg_path, source_root = resolve_paths(
@@ -295,24 +501,46 @@ def main():
             print(f"❌ {rp.key}: {e}", file=sys.stderr)
             sys.exit(2)
         source_roots.add(source_root)
+        reports_by_root.setdefault(source_root, []).append(rp)
         logger.info(
             "Resolved %s → source_root=%s | exact_pdg=%s",
             rp.key, source_root, pdg_path.name if pdg_path else "not required",
         )
 
     compile_db_paths: set[Path] = set()
+    compile_db_results: list[dict] = []
+    compile_db_by_root: dict[Path, Path] = {}
     if not args.no_lite_graph and not args.pdg:
-        for source_root in source_roots:
-            database = (
-                Path(args.compile_commands).expanduser().resolve()
-                if args.compile_commands
-                else source_root / "compile_commands.json"
+        if args.compile_commands and len(source_roots) > 1:
+            message = (
+                "--compile-commands names one file but this run resolves "
+                f"{len(source_roots)} source roots. Run each project separately "
+                "or omit it so each project can reuse or generate its own "
+                "compile_commands.json."
             )
-            if not database.is_file():
+            manifest.update({
+                "status": "preflight_failed",
+                "finished_at_utc": datetime.now(timezone.utc).isoformat(),
+                "error": message,
+            })
+            write_manifest(layout, manifest)
+            print(f"❌ {message}", file=sys.stderr)
+            sys.exit(2)
+        for source_root in source_roots:
+            try:
+                result = ensure_compile_commands(
+                    source_root,
+                    reports_by_root[source_root],
+                    explicit_path=args.compile_commands,
+                    auto_generate=not args.no_auto_compile_commands,
+                    report_format=args.report_format,
+                    args=args,
+                    allow_llm=not args.no_auto_compile_commands,
+                    timeout=max(30.0, args.lite_graph_timeout),
+                )
+            except (CompileCommandsError, OSError) as exc:
                 message = (
-                    f"compile database not found: {database}. Place it at "
-                    "<project-root>/compile_commands.json or pass "
-                    "--compile-commands <path>."
+                    f"{source_root}: compile database preflight failed: {exc}"
                 )
                 manifest.update({
                     "status": "preflight_failed",
@@ -322,7 +550,20 @@ def main():
                 write_manifest(layout, manifest)
                 print(f"❌ {message}", file=sys.stderr)
                 sys.exit(2)
-            compile_db_paths.add(database)
+            compile_db_paths.add(result.path)
+            compile_db_by_root[source_root] = result.path
+            compile_db_results.append(result.to_dict())
+            logger.info(
+                "Compile database for %s: %s (%s, %d entries)",
+                source_root,
+                result.path,
+                result.source,
+                result.entry_count,
+            )
+            for warning in result.warnings:
+                logger.warning("compile database: %s", warning)
+
+        args.compile_commands_by_root = compile_db_by_root
 
     actual_project = (
         next(iter(source_roots)).name if len(source_roots) == 1 else "mixed"
@@ -333,6 +574,7 @@ def main():
         "exact_pdg": str(pdg_path) if pdg_path else None,
         "graph_strategy": "exact" if args.no_lite_graph else "tree-sitter-first",
         "compile_commands": sorted(str(path) for path in compile_db_paths),
+        "compile_commands_resolution": compile_db_results,
     })
     write_manifest(layout, manifest)
 
@@ -353,6 +595,9 @@ def main():
                 key: summary[key]
                 for key in ("total", "tp", "fp", "unknown", "error")
             },
+            "llm": summary.get("llm", {}),
+            "preprocess_cache_stats": preprocess_cache_stats(),
+            "graph_cache_stats": graph_cache_stats(),
         })
     except BaseException as exc:
         manifest.update({
@@ -369,7 +614,7 @@ def main():
 
 
 def _project_hint(args, reports) -> str:
-    for value in (getattr(args, "project", None), getattr(args, "source_root", None)):
+    for value in (getattr(args, "source_root", None), getattr(args, "project", None)):
         if value:
             return Path(str(value)).name
     if getattr(args, "scan_dir", None):

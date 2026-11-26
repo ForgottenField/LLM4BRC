@@ -5,7 +5,6 @@ from __future__ import annotations
 from graph.cfg.models import (
     AnchorEvent,
     AssumptionFact,
-    AssumptionVerdict,
     SegmentInfo,
 )
 
@@ -214,28 +213,3 @@ class TestAssumptionFact:
         assert fact.variable == "bitfieldLength"
         assert fact.value == "bitfieldLength_"
         assert fact.is_error_start is False
-
-    def test_is_feasible_helper(self):
-        """Can check feasibility when method is available."""
-        fact = AssumptionFact(
-            event_number=1, line_number=10, segment_index=0,
-            variable="x", operator=">", value="0",
-            raw_description="Assuming 'x' is > 0",
-            is_error_start=False,
-        )
-        # Default: no layer1_result → feasible unless contradicted
-        assert fact.is_feasible() is True
-
-
-class TestAssumptionVerdict:
-    """AssumptionVerdict enum — outcome of assumption feasibility check."""
-
-    def test_verdict_values(self):
-        """Verdict has FEASIBLE and INFEASIBLE values."""
-        assert AssumptionVerdict.FEASIBLE.value == "feasible"
-        assert AssumptionVerdict.INFEASIBLE.value == "infeasible"
-
-    def test_verdict_truthiness(self):
-        """FEASIBLE is truthy, INFEASIBLE is falsy."""
-        assert AssumptionVerdict.FEASIBLE
-        assert not AssumptionVerdict.INFEASIBLE

@@ -7,6 +7,14 @@ from tree_sitter_backend.compile_db import (
     CompileDatabaseError,
     default_compile_commands,
 )
+from tree_sitter_backend.graph_cache import (
+    GraphCache,
+    GraphCacheContext,
+    clear_graph_cache,
+    configure_graph_cache,
+    get_graph_cache,
+    graph_cache_stats,
+)
 from tree_sitter_backend.models import (
     BasicBlock,
     CallRef,
@@ -14,8 +22,17 @@ from tree_sitter_backend.models import (
     CodeIndex,
     FunctionGraph,
     FunctionInfo,
+    FunctionResolution,
     GraphEdge,
     GraphNode,
+    MacroInvocation,
+    TypeContext,
+)
+from tree_sitter_backend.preprocess_cache import (
+    clear_preprocess_cache,
+    configure_preprocess_cache,
+    get_preprocess_cache,
+    preprocess_cache_stats,
 )
 from tree_sitter_backend.syntax import SyntaxNode, snapshot_tree
 from tree_sitter_backend.worker import build_index_isolated
@@ -30,11 +47,24 @@ __all__ = [
     "CompileDatabaseError",
     "FunctionGraph",
     "FunctionInfo",
+    "FunctionResolution",
     "GraphEdge",
+    "GraphCache",
+    "GraphCacheContext",
     "GraphNode",
+    "MacroInvocation",
+    "TypeContext",
     "TreeSitterBackend",
     "build_index_isolated",
     "default_compile_commands",
+    "clear_preprocess_cache",
+    "clear_graph_cache",
+    "configure_graph_cache",
+    "configure_preprocess_cache",
+    "get_preprocess_cache",
+    "get_graph_cache",
+    "graph_cache_stats",
+    "preprocess_cache_stats",
     "SyntaxNode",
     "snapshot_tree",
 ]

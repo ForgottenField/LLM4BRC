@@ -53,6 +53,56 @@ _MAX_KEY_LEN = 80
 _DOCUMENT_CACHE: dict[tuple[str, int, int, str | None], ReportModel] = {}
 
 
+def _path_components(value: str) -> tuple[str, ...]:
+    """Portable path components from a report heading or BUGFILE."""
+    text = (value or "").replace("\\", "/")
+    if re.match(r"^[A-Za-z]:", text):
+        text = text[2:]
+    return tuple(part for part in text.split("/") if part not in ("", "."))
+
+
+def _suffix_depth(section: str, bug_file: str) -> int:
+    """Length of *section*'s path suffix shared with *bug_file*, or zero."""
+    section_parts = _path_components(section)
+    bug_parts = _path_components(bug_file)
+    if not section_parts or len(section_parts) > len(bug_parts):
+        return 0
+    if bug_parts[-len(section_parts):] != section_parts:
+        return 0
+    return len(section_parts)
+
+
+def _embedded_aliases(
+    model: SourceCodeModel,
+    finding: BugFinding,
+    sections: dict[str, dict[int, str]],
+) -> dict[str, Path]:
+    """Map an unambiguous basename-only section to a strongly resolved BUGFILE.
+
+    The mapping is evidence association only: it does not make a weak basename
+    usable for graph or source selection.  It is safe because ``BUGFILE`` has
+    already been positioned strongly and the section heading shares its longest
+    unique path suffix.
+    """
+    bug_local = model.resolve_strong(finding.location.file)
+    if bug_local is None:
+        return {}
+    scored = sorted(
+        (
+            (_suffix_depth(reported, finding.location.file), reported)
+            for reported in sections
+        ),
+        reverse=True,
+    )
+    best_depth = scored[0][0] if scored else 0
+    if best_depth == 0:
+        return {}
+    best = [reported for depth, reported in scored if depth == best_depth]
+    if len(best) != 1:
+        return {}
+    return {best[0]: bug_local}
+
+
 def clear_document_cache() -> None:
     """Clear parsed-document memoisation."""
     _DOCUMENT_CACHE.clear()
@@ -222,7 +272,7 @@ class ReportFrontend:
         # it means snippets come from the report (line alignment stays
         # meaningful) while resolution still finds the local file for the
         # PDG/CFG side.
-        self._register_embedded(document, model)
+        self._register_embedded(document, model, finding)
         # The report is an index, the model is its reader: read the code the
         # index points at *now*, so no stage below has to decide for itself
         # which file to open.  (See ``SourceCodeModel.materialize`` — it is the
@@ -242,8 +292,8 @@ class ReportFrontend:
         unresolved = model.unresolved(finding)
         if unresolved:
             warnings.append(
-                f"{len(unresolved)} file(s) the report names do not exist under "
-                f"{self.source_root or '<unset source root>'}: "
+                f"{len(unresolved)} file(s) the report names have no unique "
+                f"positional match under {self.source_root or '<unset source root>'}: "
                 + ", ".join(r.reported for r in unresolved[:3])
             )
         return LoadedReport(
@@ -346,7 +396,11 @@ class ReportFrontend:
         return bases
 
     @staticmethod
-    def _register_embedded(document: ReportModel, model: SourceCodeModel) -> None:
+    def _register_embedded(
+        document: ReportModel,
+        model: SourceCodeModel,
+        finding: BugFinding,
+    ) -> None:
         """Hand every file's embedded source in the document to the code model.
 
         Two spellings of the same idea, and the order is the rule:
@@ -356,10 +410,9 @@ class ReportFrontend:
           its own section, so this is the copy that says what line 641 of *this
           file* is.
         * ``finding.raw["source_snippets"]`` — the bug file's window, filtered
-          by **line number alone over the whole document**.  It is what CSA
-          reports have always been read through, and it also collects lines of
-          that number from the report's other file sections — or, where the bug
-          file has a blank line, plain fills it with a neighbouring file's code.
+          by **line number alone over the whole document**.  It can collect
+          lines of that number from other file sections, so it is used only
+          when the report has no per-file sections at all.
 
         Registering both under one key merged them, and a merge can only
         *overwrite* a wrong line: where the bug file has a blank, the foreign
@@ -375,21 +428,30 @@ class ReportFrontend:
         did not apply, which is a change of revision, invisible in the text.
 
         Embedded source is keyed by the resolved local file, not by the raw
-        section heading.  CSA commonly renders a relative heading and an
-        absolute ``BUGFILE`` for the same file; treating both as separate keys
-        used to trigger the line-only window and mix lines across sections.
+        section heading.  A basename-only heading is associated with the
+        already strongly resolved ``BUGFILE`` when it has the unique longest
+        matching suffix; this is mapping-only and does not weaken source
+        selection elsewhere.
         """
-        for finding in document.findings:
-            for reported, lines in (finding.raw.get("embedded_files") or {}).items():
-                model.add_embedded(reported, lines)
+        finding_sections = finding.raw.get("embedded_files") or {}
+        aliases = _embedded_aliases(model, finding, finding_sections)
+        for reported, lines in finding_sections.items():
+            model.add_embedded(
+                reported,
+                lines,
+                canonical=aliases.get(reported),
+            )
         for reported, lines in (document.metadata.get("embedded_files") or {}).items():
             model.add_embedded(reported, lines)
-        for finding in document.findings:
-            reported = finding.location.file
-            if reported and not model.has_embedded(reported):
-                model.add_embedded(
-                    reported, finding.raw.get("source_snippets") or {},
-                )
+        reported = finding.location.file
+        has_file_sections = bool(
+            finding_sections
+            or model.embedded_files
+        )
+        if reported and not has_file_sections and not model.has_embedded(reported):
+            model.add_embedded(
+                reported, finding.raw.get("source_snippets") or {},
+            )
 
 
 def load_report(

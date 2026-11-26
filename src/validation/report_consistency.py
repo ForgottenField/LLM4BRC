@@ -1,4 +1,4 @@
-"""Report self-contradiction check (deterministic, no LLM).
+"""Deterministic report-path consistency checks.
 
 A CSA bug report's path asserts a *direction* for every branch condition it
 walks.  When the same condition is asserted in **both** directions on one path,
@@ -6,26 +6,28 @@ with no write to the condition's variables in between, the reported path cannot
 be realized by any input: the report is a false positive, and that conclusion
 needs no path enumeration, no POC, and no model call.
 
-Why the existing layers miss it
--------------------------------
+The primary same-condition check now consumes Stage 4's
+``ConstraintRepresentation.path_constraints``.  Stage 2 has already resolved
+each report branch to source, function, line, condition text, and direction;
+Stage 4 is therefore the first layer that can compare those claims without
+depending on the retired segment branch trees.
+
+Why the other layers miss it
+----------------------------
 * The report's own step text carries no values — CSA prints ``Assuming the
   condition is true/false`` and ``Taking false branch``, so
   :func:`~graph.cfg.feasibility.extract_assumptions_from_events`
   extracts nothing for those steps (:func:`_check_constraint_conflict` then has
   no constraint to compare, and ``_check_global_path_consistency`` is asked
   about the *selected* combination, not the report's path).
-* The branch conditions themselves live in the CFG/PDG layer, where
-  :class:`~validation.conflicts.ConflictChecker` compares a
-  branch against its segment postcondition / established state — never against
-  another branch of the report path.
+* The branch conditions themselves live in the CFG/PDG layer. The retired
+  branch filter compared a branch against its segment postcondition or
+  established state, never against another branch of the report path.
 
-The characterization this module exploits: a condition's *text* is available
-from the CFG/PDG branch nodes (keyed by source line), and its *direction* is
-stated by the report's own events.  Joining the two yields, for the first time,
-the report's branch decisions as (condition, direction) pairs — see
-:func:`condition_claims`.  Two claims with the same condition text and opposite
-directions, on different lines of the same function, with no intervening write,
-are contradictory.
+The characterization this module exploits: Stage 4's path constraints carry both
+the condition text and the report-selected direction.  Two enforceable claims
+with the same condition text and opposite directions, on different lines of the
+same function, with no intervening write or call, are contradictory.
 
 Measured examples (both labelled FPs in the faiss corpus, both verified in
 ``index_read.cpp``):
@@ -61,13 +63,9 @@ Soundness guards (all of them must hold before a contradiction is reported):
    the condition is …`` steps for one condition text then describe two symbols,
    not a contradiction.  Any ``Calling 'x'`` step between the claims vetoes the
    pair (484-1 has none: its two assumptions are adjacent branch steps).
-5. **Unambiguous line pairing.**  A source line may own several conditions (one
-   per ``||`` operand).  Claims are paired positionally (report event order ↔
-   PDG column order) and only when the counts match exactly; otherwise the line
-   is skipped.  The two orders agree because ``||``/``&&`` operands are
-   evaluated left to right, which is also the order Clang emits their blocks
-   in — and a short-circuit that never evaluates an operand yields *fewer*
-   report steps than nodes, i.e. a count mismatch, i.e. skip.
+5. **Enforceable evidence only.**  Undirected, jump, switch, and unavailable
+   CFG constraints are excluded.  A claim is used only when Stage 4 marked its
+   boolean direction as enforceable.
 
 Conservative by construction: every guard fails *closed* (no claim), so a
 missed contradiction degrades to the pipeline's existing behaviour, while a
@@ -81,22 +79,12 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Iterable
 
 from graph.cfg.conditions import extract_condition_from_lines
 from report.models import code_model_of
 
 logger = logging.getLogger(__name__)
-
-#: CSA's own wording for a branch outcome on a reported path step:
-#: ``← Assuming the condition is true →``.  The control events
-#: (``← Taking false branch →``) restate the same decision, usually on the
-#: enclosing statement's line rather than the condition's, so they are never
-#: used as a direction source here.
-_DIRECTION_RE = re.compile(r"Assuming\s+the\s+condition\s+is\s+(true|false)", re.I)
-
-#: PDG node ids look like ``S_901_13`` — line 901, column 13.  The column is
-#: what orders several conditions sharing one line (``a || b || c``).
-_PDG_NODE_RE = re.compile(r"_S_(\d+)_(\d+)$")
 
 #: Branch expressions that carry no condition: the callee leaf sentinel and the
 #: ``branch=True`` fallback that :func:`_infer_condition_from_event` produces
@@ -136,6 +124,7 @@ class ConditionClaim:
     condition: str
     function_name: str
     source_file: str
+    constraint_id: str = ""
 
     def describe(self) -> str:
         return (f"{self.condition} → "
@@ -210,8 +199,7 @@ def evaluate_control_direction_conflicts(
             continue
         line = int(event.get("line_number") or 0)
         raw_file = event.get("file_path") or bug_file
-        resolved = model.resolve(str(raw_file)) if raw_file else None
-        local = resolved.local if resolved is not None else None
+        local = model.resolve_strong(str(raw_file)) if raw_file else None
         if local is None:
             continue
         lines = model.lines(local)
@@ -376,125 +364,69 @@ def _constant_value(value: str, macros) -> int | None:
 # ─── Claim extraction ─────────────────────────────────────────────────────────
 
 
-def condition_claims(segments: list, path_events: list) -> list[ConditionClaim]:
-    """Join the report's branch directions with the CFG/PDG condition texts.
+def condition_claims(
+    constraints: Iterable,
+    path_events: list | None = None,
+) -> list[ConditionClaim]:
+    """Extract enforceable boolean report claims from Stage 4 constraints.
 
-    Returns the report path's branch decisions as ``(condition, direction)``
-    pairs.  Steps whose line owns no condition node, or whose line's node count
-    disagrees with the number of reports steps on it, are dropped (guard 5).
+    Direction is no longer recovered from report text by matching a line against
+    a separate branch tree.  Stage 2 resolves the report event to a CFG edge and
+    Stage 4 records that decision in ``PathConstraint``; this function consumes
+    that single binding.  ``path_events`` remains accepted for call-site
+    compatibility but is not needed to build a claim.
     """
-    line_conditions = _line_condition_index(segments)
-    if not line_conditions:
-        return []
-
-    # Direction records, grouped by line, in path order.
-    by_line: dict[int, list[tuple[int, bool]]] = {}
-    for evt in path_events or []:
-        desc = evt.get("description", "") if isinstance(evt, dict) else ""
-        m = _DIRECTION_RE.search(desc)
-        if not m:
+    del path_events
+    claims: list[ConditionClaim] = []
+    seen: set[tuple[str, int, str, bool]] = set()
+    for constraint in constraints or ():
+        if not bool(getattr(constraint, "enforceable", False)):
             continue
-        line = int(evt.get("line_number", 0) or 0)
+        if getattr(constraint, "operator", "") != "==":
+            continue
+        raw_value = str(getattr(constraint, "value", "") or "").lower()
+        if raw_value not in {"true", "false"}:
+            continue
+        condition = str(getattr(constraint, "condition", "") or "").strip()
+        if _NO_CONDITION_RE.match(condition):
+            continue
+        if not _IDENT_RE.search(_STRING_LIT_RE.sub("", condition)):
+            continue
+        line = int(getattr(constraint, "line", 0) or 0)
         if line <= 0:
             continue
-        by_line.setdefault(line, []).append(
-            (int(evt.get("path_number", 0) or 0), m.group(1).lower() == "true"),
+        event_numbers = tuple(
+            int(number)
+            for number in (getattr(constraint, "event_numbers", ()) or ())
+            if int(number) > 0
         )
-
-    claims: list[ConditionClaim] = []
-    for line, records in by_line.items():
-        nodes = line_conditions.get(line)
-        if not nodes:
+        if not event_numbers:
             continue
-        if len(nodes) != len(records):
-            # Ambiguous attribution — several conditions on one line and a
-            # different number of steps.  Pairing them by position would guess.
-            logger.debug(
-                "report-consistency: L%d has %d condition(s) but %d report "
-                "step(s) — skipping the line", line, len(nodes), len(records),
-            )
+        function_name = str(getattr(constraint, "function_name", "") or "")
+        source_file = str(getattr(constraint, "file", "") or "")
+        direction = raw_value == "true"
+        constraint_id = str(
+            getattr(constraint, "constraint_id", "") or ""
+        )
+        key = (
+            _normalize(condition),
+            line,
+            constraint_id or function_name,
+            direction,
+        )
+        if key in seen:
             continue
-        records.sort(key=lambda r: r[0])
-        for (event_number, direction), node in zip(
-            records, sorted(nodes, key=lambda n: n.column),
-        ):
-            claims.append(ConditionClaim(
-                event_number=event_number,
-                line=line,
-                direction=direction,
-                condition=node.condition,
-                function_name=node.function_name,
-                source_file=node.source_file,
-            ))
+        seen.add(key)
+        claims.append(ConditionClaim(
+            event_number=min(event_numbers),
+            line=line,
+            direction=direction,
+            condition=condition,
+            function_name=function_name,
+            source_file=source_file,
+            constraint_id=constraint_id,
+        ))
     return claims
-
-
-@dataclass(frozen=True)
-class _LineCondition:
-    """One condition a source line owns, with the column that orders it."""
-
-    condition: str
-    function_name: str
-    source_file: str
-    column: int
-
-    @property
-    def key(self) -> str:
-        """Identity for comparing two conditions: whitespace-insensitive text."""
-        return _normalize(self.condition)
-
-
-def _line_condition_index(segments: list) -> dict[int, list[_LineCondition]]:
-    """``line → [_LineCondition]`` from the segments' branch trees.
-
-    Each segment's tree covers its own (file, function); the file is taken from
-    the segment because the branch nodes themselves carry no ``source_file``.
-    The callee leaf sentinel and the ``branch=…`` fallback are dropped — they
-    are not conditions.
-    """
-    index: dict[int, list[_LineCondition]] = {}
-    for seg in segments or []:
-        tree = getattr(seg, "cfg_branch_tree", None)
-        if tree is None:
-            continue
-        src = getattr(seg, "function_file", "") or ""
-        for node in _walk_tree(list(getattr(tree, "root_branches", []) or [])):
-            cond = (getattr(node, "condition_expr", "") or "").strip()
-            if _NO_CONDITION_RE.match(cond):
-                continue
-            if not _IDENT_RE.search(_STRING_LIT_RE.sub("", cond)):
-                continue
-            line = int(getattr(node, "source_line", 0) or 0)
-            if line <= 0:
-                continue
-            fn = (getattr(node, "function_name", "")
-                  or getattr(tree, "function_name", "") or "")
-            entry = _LineCondition(
-                condition=cond,
-                function_name=fn,
-                source_file=src,
-                column=_node_column(getattr(node, "node_id", "") or ""),
-            )
-            bucket = index.setdefault(line, [])
-            if entry not in bucket:
-                bucket.append(entry)
-    return index
-
-
-def _walk_tree(nodes: list) -> list:
-    """Depth-first flattening of a segment's branch tree."""
-    out: list = []
-    for n in nodes:
-        out.append(n)
-        children = getattr(n, "children", None) or []
-        if children:
-            out.extend(_walk_tree(children))
-    return out
-
-
-def _node_column(node_id: str) -> int:
-    m = _PDG_NODE_RE.search(node_id)
-    return int(m.group(2)) if m else 0
 
 
 def _normalize(condition: str) -> str:
@@ -506,19 +438,19 @@ def _normalize(condition: str) -> str:
 
 
 def detect_report_contradictions(
-    segments: list, path_events: list, source_root: str | None = None,
+    constraints: Iterable, path_events: list, source_root: str | None = None,
     model=None,
 ) -> list[ReportContradiction]:
     """All same-condition-opposite-direction pairs on the report's own path.
 
-    *source_root* is only used to locate the source file when a segment carries
-    no absolute ``function_file``; when it cannot be read the pair is skipped.
+    *constraints* are Stage 4 path constraints.  *source_root* is only used to
+    locate a relative source file; when it cannot be read the pair is skipped.
 
     *model* is the report's code model and is what places that file; passing it
-    is what lets the write scan actually run on a report whose ``function_file``
-    is the build machine's path (see :func:`_read_source`).
+    is what lets the write scan run on a report whose constraint file is the
+    build machine's path (see :func:`_read_source`).
     """
-    claims = condition_claims(segments, path_events)
+    claims = condition_claims(constraints, path_events)
     if not claims:
         return []
 
@@ -718,7 +650,9 @@ def _read_source(
         return None
     local: Path | None = None
     if model is not None:
-        local = model.resolve(source_file).local
+        local = model.resolve_strong(source_file)
+        if local is None:
+            return None
     candidates: list[str] = []
     if local is not None:
         candidates.append(str(local))

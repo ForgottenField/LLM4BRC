@@ -20,9 +20,14 @@ class ClaudeProvider(LLMProvider):
 
     def __init__(self, config: LLMConfig) -> None:
         super().__init__(config)
+        client_options = {
+            "api_key": config.api_key,
+            "timeout": config.default_timeout,
+        }
+        if config.base_url:
+            client_options["base_url"] = config.base_url
         self._client = Anthropic(
-            api_key=config.api_key,
-            timeout=config.default_timeout,
+            **client_options,
         )
 
     def send(self, request: LLMRequest) -> LLMResponse:

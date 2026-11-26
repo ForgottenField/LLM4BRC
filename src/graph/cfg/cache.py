@@ -8,7 +8,7 @@ are dropped before branch extraction ever runs.
 
 :class:`CFGCacheSet` loads exactly the TUs a path needs, on demand, and presents
 them as one merged ``{signature: CFGFunction}`` mapping — the shape
-``CFGBranchExtractor`` / ``ConflictChecker`` already consume (their lookups are
+the CFG branch extraction layer already consumes (its lookups are
 plain dict scans).
 
 Notes

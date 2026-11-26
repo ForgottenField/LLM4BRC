@@ -9,6 +9,11 @@
 >
 > 方法论的**唯一权威描述**在 [`docs/pipeline-stages.md`](docs/pipeline-stages.md)——本 README 只是索引与上手指南。
 
+> The CLI now defaults to the integrated Stage 1-7 analyzer. Per-report results
+> include stage timing, LLM token usage, and feasibility evidence. The historical
+> Stage 8-10 verifier remains available with `--legacy-stage8-10`; see
+> [`docs/integrated-stage1-7.md`](docs/integrated-stage1-7.md).
+
 ---
 
 ## 1. 它解决什么问题
@@ -142,8 +147,31 @@ docs/                          # Method documentation (see section 7)
 - `cmake ≥ 3.16`
 - 所选 LLM Provider 的 API key（默认 DeepSeek）
 
-Provider API keys are read from `config/api_key.json`. The file is gitignored;
-use `config/api_key.example.json` as the schema.
+Provider API key, model, and base URL are read from
+`config/api_key.json`. The file is gitignored; use
+`config/api_key.example.json` as the schema:
+
+```json
+{
+  "deepseek": {
+    "api_key": "...",
+    "model": "deepseek-chat",
+    "base_url": "https://api.deepseek.com"
+  }
+}
+```
+
+Flat provider-prefixed fields are also supported:
+
+```json
+{
+  "DEEPSEEK_API_KEY": "...",
+  "DEEPSEEK_MODEL": "deepseek-chat",
+  "DEEPSEEK_BASE_URL": "https://api.deepseek.com"
+}
+```
+
+CLI values (`--model`, `--base-url`) take precedence over the file.
 
 Project and test dependencies are managed by `pyproject.toml`:
 
@@ -199,6 +227,7 @@ python3 run_pipeline.py --project faiss --no-lite-graph --pdg pdg_faiss.json
 | `--batch-summary` | Override the aggregate JSON path |
 | `--provider` | LLM provider: `deepseek` (default), `gpt`, or `claude` |
 | `--model` | Override the provider's default model |
+| `--base-url` | Override the provider API base URL |
 | `--llm-timeout` | Per-request LLM timeout in seconds (default: 120) |
 | `--api-key-file` | Credential JSON path (default: `config/api_key.json`) |
 | `--results-root` | Root for timestamped run outputs (default: `results/`) |

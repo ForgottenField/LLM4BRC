@@ -256,6 +256,23 @@ class TestSourceRootInference:
         assert source_root == root.resolve()
         assert pdg_path == pdg.resolve()
 
+    def test_explicit_source_root_overrides_project(
+        self, tmp_path: Path, sarif_path: Path, pdg: Path
+    ) -> None:
+        project = tmp_path / "report-project"
+        project.mkdir()
+        actual_root = tmp_path / "checkout"
+        actual_root.mkdir()
+        _, _, _, source_root = rps._resolve_paths(
+            _args(
+                project=str(project),
+                source_root=str(actual_root),
+                pdg=str(pdg),
+            ),
+            ReportRef(sarif_path),
+        )
+        assert source_root == actual_root.resolve()
+
     def test_missing_pdg_raises_rather_than_using_another(self, tmp_path: Path,
                                                           sarif_path: Path) -> None:
         # A project name with no ``pdg_<name>.json`` beside the code: the run

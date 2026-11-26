@@ -75,8 +75,8 @@ HTML 形状**。当时实际做的是后者——把 CodeQL 的 finding 手工�
 **规范模型不装的东西，下游必须拿不到。** 这条是本层的核心纪律，有四个具体后果（前三条都写在
 `adapters/sarif.py` 的模块注释里）：
 
-1. SARIF 的步骤**永不**被分类成 `CONTROL`——那是数据流轨迹，不是分支决策；给它一个 `CONTROL`，
-   阶段 6a 会拿到一个它从未被告知的方向，阶段 5 会拿到一个它无法检查的条件。
+1. SARIF 的步骤**永不**被分类成 `CONTROL`——那是数据流轨迹，不是分支决策；给它一个
+   `CONTROL`，Stage 4 会拿到一个它从未被告知的方向。
 2. SARIF 的第一个 flow location **不**被改写成 `ERROR_START`——污染类查询里它是 **source**，
    不是同一个断言。
 3. 报告没有函数名就是没有（SARIF 没有 `FUNCTIONNAME`），前端不猜；CLI 从 PDG 反推（见 §7）。
@@ -296,8 +296,8 @@ python3 run_pipeline.py --list-findings --report x.sarif
 | 消费者 | 位置 | 从模型取什么 |
 |---|---|---|
 | 分段 / CFG 归因 | `cfg_feasibility._resolve_local_path`、`_resolve_source_file_for_cfg` | 路径解析 |
-| 6a 自相矛盾门 | `report_consistency._read_source` | claim 所在文件的行走 `model.lines` |
-| 6b 入口状态门 | `entry_state.detect_fabricated_entry_state` | 用 `code_model_of(parsed)` 解析 bug 文件、`model.lines` 读它；弱命中返回 `None`（"查不了"，不是"没有"） |
+| Stage 4 report-path contradiction | `report_consistency._read_source` | claim 所在文件的行走 `model.lines` |
+| Stage 4 entry-state check | `entry_state.detect_fabricated_entry_state` | 用 `code_model_of(parsed)` 解析 bug 文件、`model.lines` 读它；弱命中返回 `None`（"查不了"，不是"没有"） |
 | 路径渲染 | `cfg_models.BugReportPath.source_between` | `code_model.lines` |
 | constraint-completion prompt | `services.path_analyzer._build_event_source_index` | 事件源码索引 |
 | POC 生成 / 审计 prompt | `source_context.SourceContextExtractor` | 主文件窗口、companion 窗口、被调函数体（`function_files` 先问 PDG 索引，再问树索引；不再 `rglob` 猜、不再拼 `-inl.h`） |
@@ -339,7 +339,8 @@ python3 run_pipeline.py --list-findings --report x.sarif
    **同理，"读代码"也只有一套**（§7.3）：除三处声明式例外（`scan_call_sites`、
    `_build_class_to_file_map`、`constraint_miner`），管线里没有第二处 `read_text` 读项目源码。
 4. **`basename` 是弱策略**，`STRONG_STRATEGIES` 不含它；**管线里按用途取用**：
-   `_resolve_local_path` 这类"把结果当权威"的消费者只接受强策略，弱命中返回 `None`（6b 的
+   `_resolve_local_path` 这类"把结果当权威"的消费者只接受强策略，弱命中返回 `None`（Stage 4
+   entry-state check 的
    `entry_state._resolve_local`、B8 的 `source_context._resolve_to_local` 同一条规则，写法一致——
    同一问题的两个接缝不许对"解析成功"有不同定义）。兜底比错觉好。歧义时用 `rivals`
    （不含选中项），报"全部同名文件"时用 `candidates`。
@@ -388,7 +389,7 @@ python3 tools/abc_compare.py      <回归集>          # clone_index 仍 2 段 /
 | 通道 | 改动前 → 改动后（同一批报告） |
 |---|---|
 | POC prompt 的三块文本（主文件窗口 / 调用链 / 被调函数体，7 份） | **6 份逐字节相同**，1 份不同且是**修正**：`fourcc_inv_printable-5-1` 原先拿到的是**错函数**的 35 行（把 `read_VectorTransform` 里的调用点当函数体），现在由 PDG 索引定到 `faiss/impl/io.cpp` 的真定义 |
-| 6b 入口状态命中集合（protobuf/faiss/aria2/folly 共 53 份） | **逐字节相同**（仍 2 份：`numbers.cc-SimpleAtob-{11,5}-1`，解析出的文件路径也相同） |
+| Stage 4 entry-state 命中集合（protobuf/faiss/aria2/folly 共 53 份） | **逐字节相同**（仍 2 份：`numbers.cc-SimpleAtob-{11,5}-1`，解析出的文件路径也相同） |
 | 树内打开的文件数（模型外的 `read_text` 计入同一口径） | 69→4、85→6、4543→1445、2025→1495、54→2、62→4、6→2 |
 
 

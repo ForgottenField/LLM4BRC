@@ -117,11 +117,11 @@ def resolve_report_source_file(
         if file_name_hint and candidate == file_name_hint:
             candidate = Path(candidate).name
             if project_root:
-                hits = model.resolve(candidate)
-                if hits.local:
-                    return hits.local
+                hit = model.resolve(candidate)
+                if hit.is_usable:
+                    return hit.local
             continue
         resolved = model.resolve(str(candidate))
-        if resolved.local:
+        if resolved.is_usable:
             return resolved.local
     return None

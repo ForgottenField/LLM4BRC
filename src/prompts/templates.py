@@ -1140,66 +1140,6 @@ If contradictory:
 
 
 # ---------------------------------------------------------------------------
-# Semantic feasibility — range/finite-domain variable conflict (Step 3.5b)
-# ---------------------------------------------------------------------------
-# The CSA path is checked as a whole (not anchor-by-anchor) for a self-conflict
-# on a *guard-pinned / finite-domain* variable.  The report's own source is
-# scanned (domain_facts.domain_facts_from_lines) to recover the small constant
-# set a variable like the fourcc tag ``h`` is pinned to, which CSA treats as
-# free because the constant factory (fourcc) is opaque/out-of-line.  The LLM
-# then decides whether the reported path forces such a variable to be
-# simultaneously inside and outside its pinned set (e.g. admitted into a deref
-# region only when ``h ∈ S``, yet every sub-guard that would assign the
-# deref'd pointer is taken FALSE so the pointer stays null).  That is a
-# constraint conflict => the reported bug state is unreachable => FP.
-#
-# NOTE: {bug_type} etc. are .format()-substituted scalars that never contain
-# braces.  The C++ skeleton and the domain-fact text are appended RAW after
-# formatting in path_analyzer (they may contain '{' / '}').
-SEMANTIC_FEASIBILITY_SYSTEM_PROMPT = """You are a C++ static-analysis expert checking a single CSA bug report for a *range / finite-domain variable constraint conflict*.
-
-CSA often models a variable read from external input (a file/stream/parsed header) as able to take ANY value. But the source actually pins it to a small fixed set via equality guards against constants — often produced by an opaque, out-of-line constant factory such as `fourcc("rrot")` (a little-endian uint32 type tag). CSA cannot see this pinning (it treats `fourcc(...)` as an uninterpreted symbol), so it reports as "feasible" a path that is semantically impossible.
-
-Your job: given the reported path's control decisions and the recovered finite domain of the guard variable(s), decide whether the reported bug state forces such a variable to be simultaneously INSIDE and OUTSIDE its pinned set. If so, the bug path is INFEASIBLE — the report is a FALSE POSITIVE.
-
-Rules (be CONSERVATIVE — only conclude "contradictory" when the source genuinely forces the conflict):
-1. Identify the guard/finite-domain variable (e.g. `h`) and the exact constant set each of its guards pins it to.
-2. A region-entry guard taken TRUE that gates the reported deref (e.g. `if (h == A || h == B || h == C)`) admits the variable into set S = {A, B, C}.
-3. If, to reach the deref with a pointer still NULL (its null-initializer never overwritten), the reported path takes FALSE on EVERY sub-guard that would assign that pointer — and those sub-guards' tags partition/exhaust exactly S — then the variable would need to equal one of S (to be inside the region) AND equal none of S (to keep the pointer null). S ∩ ¬S = ∅ => no value reaches the bug state => INFEASIBLE.
-4. Conversely, if the path admits the variable and then only excludes a PROPER SUBSET of S (some member of S is still allowed), the pointer could legitimately stay null for that remaining member => do NOT conclude contradictory (could be a real bug).
-5. If uncertain or the evidence is not decisive, return "insufficient_info" — never force an FP.
-
-Output ONLY valid JSON. No markdown fences, no extra text."""
-
-SEMANTIC_FEASIBILITY_PROMPT = """## Semantic Feasibility — Range / Finite-Domain Variable Conflict
-
-### Bug Context
-- **Type**: {bug_type}
-- **Function**: {bug_function}
-- **Location**: {bug_location}:{bug_line}
-
-### Reported CSA Path Decisions (bug function)
-Each line is a branch the CSA report claims the path took. `TRUE` = the condition held to stay on the path; `FALSE` = the condition was negated to stay on the path.
-```
-{path_decisions}
-```
-
-### Task
-Using the control-flow source skeleton and the recovered finite-domain facts below, check whether the reported path forces a guard variable to be simultaneously inside and outside its pinned constant set (per the rules in the system prompt). Focus on how the deref'd pointer becomes non-null:
-- If reaching the deref with the pointer NULL requires taking FALSE on every guard that would assign the pointer, while entering the deref region requires the SAME guard variable to equal one of those tags, the path is INFEASIBLE => determination `contradictory` (false positive).
-
-### Output Format
-```json
-{{
-  "determination": "consistent | contradictory | insufficient_info",
-  "guard_variable": "h",
-  "pinned_set": ["A", "B", "C"],
-  "reasoning": "Explain the memberships/exclusions on the reported path and why they do or do not conflict.",
-  "detected_contradiction": null
-}}
-```
-If contradictory, set `detected_contradiction` to a one-line statement of the conflict (e.g. "h must equal one of {{rrot,PCAm,LTra,PcAm,Viqm,Pcam}} to enter the region, but is excluded from all of them to keep `lt` null"). If consistent or uncertain, leave `detected_contradiction` null."""
-# ---------------------------------------------------------------------------
 # Given a path segmented at control-flow boundaries, the LLM selects a
 # feasible path through each segment.  Selections are then merged and
 # checked for global conflicts in a separate LLM call.

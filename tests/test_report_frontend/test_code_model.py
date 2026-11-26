@@ -27,6 +27,8 @@ from report_frontend import code_model
 from report_frontend.code_model import (
     STRATEGY_BASENAME,
     STRATEGY_BUILD_PREFIX,
+    STRATEGY_CONTEXT,
+    STRATEGY_DEPENDENCY,
     STRATEGY_DIRECT,
     STRATEGY_EMBEDDED,
     STRATEGY_RELATIVE,
@@ -68,6 +70,52 @@ class TestResolutionLadder:
         assert hit.resolved and hit.local == target.resolve()
         assert hit.strategy == STRATEGY_DIRECT
 
+    def test_absolute_path_outside_root_is_not_read(
+        self, source_tree: Path, model, tmp_path: Path
+    ) -> None:
+        outside = tmp_path / "outside.cpp"
+        outside.write_text("int outside;\n")
+        hit = model.resolve(str(outside))
+        assert hit.local is None
+        assert hit.strategy == STRATEGY_UNRESOLVED
+
+    def test_parent_traversal_cannot_escape_root(
+        self, source_tree: Path, model, tmp_path: Path
+    ) -> None:
+        outside = tmp_path / "outside.cpp"
+        outside.write_text("int outside;\n")
+        hit = model.resolve("../outside.cpp")
+        assert hit.local is None
+        assert hit.strategy not in STRONG_STRATEGIES
+
+    def test_uri_base_outside_root_is_ignored(
+        self, source_tree: Path, tmp_path: Path
+    ) -> None:
+        outside = tmp_path / "outside-root"
+        outside.mkdir()
+        (outside / "remote_only.h").write_text("// remote\n")
+        model = SourceCodeModel(
+            source_root=source_tree, uri_bases=[str(outside)],
+        )
+        hit = model.resolve("remote_only.h")
+        assert hit.local is None
+
+    def test_project_local_dependency_root_is_used(
+        self, tmp_path: Path,
+    ) -> None:
+        root = tmp_path / "project"
+        dependency = root / "_external" / "include"
+        target = dependency / "boost" / "range" / "as_literal.hpp"
+        target.parent.mkdir(parents=True)
+        target.write_text("// boost header\n")
+        model = SourceCodeModel(source_root=root)
+
+        hit = model.resolve("/usr/include/boost/range/as_literal.hpp")
+
+        assert hit.local == target.resolve()
+        assert hit.strategy == STRATEGY_DEPENDENCY
+        assert hit.is_usable
+
     def test_build_prefix_is_stripped(self, model) -> None:
         hit = model.resolve(
             BUILD_ROOT + "faiss/faiss/utils/AlignedTable.h"
@@ -103,21 +151,20 @@ class TestResolutionLadder:
 
     def test_basename_match_reports_its_rivals(self, model) -> None:
         # Two files share this name in the fixture tree — the exact trap
-        # ``rglob(name)[0]`` fell into.  The model picks one *and* records both.
+        # ``rglob(name)[0]`` fell into.  Both candidates are recorded and no
+        # file is selected for analysis.
         hit = model.resolve("/nowhere/at/all/index_read.cpp")
         assert hit.strategy == STRATEGY_BASENAME
         assert hit.is_ambiguous
         assert len(hit.candidates) >= 2
 
-    def test_the_chosen_file_is_not_one_of_its_own_rivals(self, model) -> None:
-        # ``candidates`` carries the pick first, so anything *reporting* the
-        # ambiguity has to drop it — the message used to read
-        # ``X → X (also: X, Y)``, which names the chosen file as its own rival.
+    def test_an_ambiguous_basename_has_no_chosen_file(self, model) -> None:
         hit = model.resolve("/nowhere/at/all/index_read.cpp")
-        assert hit.candidates[0] == hit.local
-        assert hit.local not in hit.rivals
-        assert len(hit.rivals) == len(hit.candidates) - 1
-        assert str(hit.local) not in hit.to_dict()["ambiguous_with"]
+        assert hit.local is None
+        assert hit.is_ambiguous
+        assert not hit.resolved
+        assert not hit.is_usable
+        assert len(hit.candidates) >= 2
 
     def test_an_unambiguous_resolution_has_no_rivals(self, model) -> None:
         hit = model.resolve("faiss/impl/index_read.cpp")
@@ -168,6 +215,16 @@ class TestResolutionLadder:
         model = SourceCodeModel(source_root=None)
         assert not model.resolve("faiss/impl/index_read.cpp").resolved
 
+    def test_no_source_root_refuses_an_existing_absolute_file(
+        self, tmp_path: Path
+    ) -> None:
+        source = tmp_path / "source.cpp"
+        source.write_text("int value;\n")
+        model = SourceCodeModel(source_root=None)
+        hit = model.resolve(str(source))
+        assert hit.local is None
+        assert not hit.is_usable
+
 
 class TestStrongStrategies:
     def test_basename_is_not_strong(self) -> None:
@@ -175,10 +232,63 @@ class TestStrongStrategies:
         assert STRATEGY_EMBEDDED not in STRONG_STRATEGIES
         assert STRATEGY_UNRESOLVED not in STRONG_STRATEGIES
 
+    def test_resolve_strong_rejects_a_unique_basename(self, model) -> None:
+        assert model.resolve("/gone/AlignedTable.h").local is not None
+        assert model.resolve_strong("/gone/AlignedTable.h") is None
+
     def test_positional_strategies_are_strong(self) -> None:
         for strategy in (STRATEGY_DIRECT, STRATEGY_BUILD_PREFIX,
-                         STRATEGY_RELATIVE, STRATEGY_SUFFIX):
+                         STRATEGY_RELATIVE, STRATEGY_SUFFIX, STRATEGY_CONTEXT):
             assert strategy in STRONG_STRATEGIES
+
+
+class TestReportContextResolution:
+    def test_embedded_source_selects_the_matching_basename_candidate(
+        self, model, source_tree: Path,
+    ) -> None:
+        local = source_tree / "faiss" / "impl" / "index_read.cpp"
+        embedded = {
+            number: line
+            for number, line in enumerate(
+                local.read_text().splitlines(), start=1,
+            )
+        }
+        model.add_embedded("index_read.cpp", embedded)
+        finding = BugFinding(
+            finding_id="x",
+            analyzer=AnalyzerKind.CSA,
+            function="fourcc_inv_printable",
+            location=SourceLocation(file="/remote/index_read.cpp", line=31),
+            steps=[
+                TraceStep(
+                    index=1,
+                    kind=StepKind.REPORT,
+                    location=SourceLocation(file="index_read.cpp", line=31),
+                    function="fourcc_inv_printable",
+                ),
+            ],
+        )
+
+        resolved = model.resolve_from_report_context("index_read.cpp", finding)
+
+        assert resolved.local == local.resolve()
+        assert resolved.strategy == STRATEGY_CONTEXT
+        assert resolved.is_usable
+
+    def test_weak_evidence_keeps_an_ambiguous_basename_unresolved(
+        self, model,
+    ) -> None:
+        model.add_embedded("index_read.cpp", {1: "int only_one_unrelated_line;"})
+        finding = BugFinding(
+            finding_id="x",
+            analyzer=AnalyzerKind.CSA,
+            location=SourceLocation(file="/remote/index_read.cpp", line=1),
+        )
+
+        resolved = model.resolve_from_report_context("index_read.cpp", finding)
+
+        assert resolved.local is None
+        assert resolved.strategy == STRATEGY_BASENAME
 
 
 class TestReading:
@@ -387,6 +497,26 @@ class TestMaterialize:
             "strategy": STRATEGY_UNRESOLVED,
         }]
         assert info["files"] == []
+
+    def test_an_ambiguous_basename_is_not_materialised(self, model) -> None:
+        finding = BugFinding(
+            finding_id="x", analyzer=AnalyzerKind.CSA, rule_id="r", message="m",
+            location=SourceLocation(file="/gone/index_read.cpp", line=3),
+        )
+        info = model.materialize(finding)
+        assert info["files"] == []
+        assert len(info["unresolved"]) == 1
+        assert info["unresolved"][0]["strategy"] == STRATEGY_BASENAME
+        assert len(info["unresolved"][0]["candidates"]) >= 2
+
+    def test_a_unique_basename_is_still_too_weak_for_analysis(self, model) -> None:
+        finding = BugFinding(
+            finding_id="x", analyzer=AnalyzerKind.CSA, rule_id="r", message="m",
+            location=SourceLocation(file="/gone/AlignedTable.h", line=3),
+        )
+        info = model.materialize(finding)
+        assert info["files"] == []
+        assert info["unresolved"][0]["strategy"] == STRATEGY_BASENAME
 
     def test_a_same_stem_sibling_is_read_and_a_missing_one_is_not_invented(
         self, model, finding: BugFinding, source_tree: Path
