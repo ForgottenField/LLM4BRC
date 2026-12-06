@@ -1,4 +1,4 @@
-"""Sharded Stage 3 graph cache tests."""
+"""Sharded Stage 2 interprocedural graph-cache tests."""
 
 from __future__ import annotations
 
@@ -7,8 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from csa_analysis import BugPath, EventKind, PathEvent
-from pipeline import graph_expansion
-from pipeline import stage3_graph_cache
+from pipeline import graph_expansion, stage2_graph_cache
 from pipeline.critical_branches import analyze_critical_branches
 from pipeline.function_catalog import build_function_catalog
 from pipeline.lite_graph import _build_lite_sdg
@@ -94,6 +93,13 @@ def _analysis_context(root: Path, *, write_sources: bool = True):
             branch_condition=True,
         ),
         PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=4,
+            description="Calling 'helper'",
+            callee="helper",
+        ),
+        PathEvent(
             event_kind=EventKind.REPORT,
             file_path=str(source),
             line_number=4,
@@ -142,7 +148,7 @@ def _analysis_context(root: Path, *, write_sources: bool = True):
     return parsed, trace, sdg, catalog, index, compile_db
 
 
-def test_stage3_expansion_cache_reuses_project_graph(
+def test_stage2_expansion_cache_reuses_project_graph(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -175,7 +181,7 @@ def test_stage3_expansion_cache_reuses_project_graph(
     assert first.graph_expansion.cache_stats is not None
     assert first.graph_expansion.cache_stats["function_writes"] >= 1
     assert first.graph_expansion.cache_stats["callsite_writes"] >= 1
-    assert first.graph_expansion.cache_stats["symbol_index_writes"] == 1
+    assert first.graph_expansion.cache_stats["symbol_index_writes"] == 0
     assert any(
         function.file.endswith("helper.cpp")
         for function in first.graph_expansion.expanded_functions
@@ -190,14 +196,8 @@ def test_stage3_expansion_cache_reuses_project_graph(
             "*/projects/project/*/callgraph/edges/target/*.json.gz"
         )
     )
-    symbol_indexes = list(
-        (tmp_path / "cache" / "graph").glob(
-            "*/projects/project/*/symbols/*.json.gz"
-        )
-    )
     assert len(function_shards) == 1
     assert len(edge_shards) == 1
-    assert len(symbol_indexes) == 1
     assert not list(
         (tmp_path / "cache" / "graph").glob(
             "*/projects/project/*/expanded/*"
@@ -207,7 +207,7 @@ def test_stage3_expansion_cache_reuses_project_graph(
     graph_expansion._SOURCE_FILE_CACHE.clear()
     graph_expansion._SOURCE_SYMBOL_CACHE.clear()
     graph_expansion._SOURCE_SNAPSHOT_CACHE.clear()
-    stage3_graph_cache._PAYLOAD_CACHE.clear()
+    stage2_graph_cache._PAYLOAD_CACHE.clear()
     monkeypatch.setattr(
         graph_expansion,
         "build_index_isolated",
@@ -240,7 +240,7 @@ def test_stage3_expansion_cache_reuses_project_graph(
     assert second.critical_branch_count == first.critical_branch_count
 
 
-def test_stage3_expansion_cache_invalidates_on_source_change(
+def test_stage2_expansion_cache_invalidates_on_source_change(
     tmp_path: Path,
 ) -> None:
     configure_graph_cache(

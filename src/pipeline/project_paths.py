@@ -121,6 +121,11 @@ def infer_source_root(
         # message an operator reads, and off-layout reports land somewhere else.
         ("three levels up from the report", ref.path.parent.parent.parent)
     ]
+    if ref.path.parent.name:
+        candidates.append((
+            "report project directory under --projects-dir",
+            Path(args.projects_dir) / ref.path.parent.name,
+        ))
 
     stem = ref.path.stem
     # ``report-foo-1`` → ``foo``; ``faiss.sarif`` → ``faiss``.  A CSA report

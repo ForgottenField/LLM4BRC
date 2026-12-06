@@ -14,7 +14,7 @@ class TestDataModels:
         assert req.model == ""
         assert req.temperature == 0.0
         assert req.max_tokens == 1024
-        assert req.timeout == 60.0
+        assert req.timeout is None
 
     def test_llm_response_creation(self):
         resp = LLMResponse(
@@ -32,7 +32,7 @@ class TestDataModels:
         cfg = LLMConfig(provider_name="claude", api_key="sk-test")
         assert cfg.default_model == ""
         assert cfg.default_max_tokens == 1024
-        assert cfg.default_timeout == 60.0
+        assert cfg.default_timeout is None
 
 
 class TestProviderABC:

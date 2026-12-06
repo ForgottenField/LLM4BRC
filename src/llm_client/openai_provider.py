@@ -19,7 +19,7 @@ class OpenAIProvider(LLMProvider):
         self._client = OpenAI(
             api_key=config.api_key,
             base_url=config.base_url if config.base_url else None,
-            timeout=config.default_timeout,
+            max_retries=0,
         )
 
     def send(self, request: LLMRequest) -> LLMResponse:
@@ -28,7 +28,14 @@ class OpenAIProvider(LLMProvider):
         start = time.monotonic()
         model = request.model or self._config.default_model or "gpt-4o"
         max_tokens = request.max_tokens or self._config.default_max_tokens
-        timeout = request.timeout or self._config.default_timeout
+        timeout = (
+            request.timeout
+            if request.timeout is not None
+            else self._config.default_timeout
+        )
+        request_options = {}
+        if timeout is not None:
+            request_options["timeout"] = timeout
 
         try:
             response = self._client.chat.completions.create(
@@ -36,13 +43,18 @@ class OpenAIProvider(LLMProvider):
                 messages=request.normalized_messages(),
                 temperature=request.temperature,
                 max_tokens=max_tokens,
-                timeout=timeout,
+                **request_options,
             )
         except Exception as exc:
             self._raise_from_sdk_error(exc)
 
         elapsed = time.monotonic() - start
         choice = response.choices[0]
+        reasoning = (
+            getattr(choice.message, "reasoning_content", "")
+            or getattr(choice.message, "reasoning", "")
+            or ""
+        )
         return LLMResponse(
             content=choice.message.content or "",
             model=response.model,
@@ -54,6 +66,7 @@ class OpenAIProvider(LLMProvider):
             if response.usage
             else None,
             response_time=elapsed,
+            reasoning_chars=len(str(reasoning)),
             finish_reason=choice.finish_reason,
         )
 

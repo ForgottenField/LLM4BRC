@@ -1,6 +1,6 @@
-"""Stage 5 semantic-constraint recovery.
+"""Stage 4 semantic-constraint recovery.
 
-Stage 4 recovers constraints that are explicit on the reported execution path.
+Report-path extraction recovers constraints that are explicit on the reported execution path.
 Those constraints do not include every fact a function body establishes. A
 dispatch variable may have a finite domain, a guard may establish pointer
 nullability, or two branches may imply a field-state relationship.
@@ -20,8 +20,9 @@ from typing import Any, Iterable
 
 from graph.pdg.models import SDG
 from pipeline.critical_branches import CriticalBranchAnalysis
-from pipeline.execution_constraints import ConstraintRepresentation
+from pipeline.path_constraint_ir import PathConstraintIRSet
 from pipeline.function_catalog import FunctionCatalog, FunctionTarget
+from pipeline.object_invariants import OBJECT_INVARIANTS
 from pipeline.semantic_dependencies import (
     BugRelevantSemanticDependencySet,
     build_bug_relevant_semantic_dependency_set,
@@ -77,13 +78,6 @@ _SIMPLE_CALL_RE = re.compile(
     r"(?P<callee>[A-Za-z_]\w*(?:::\w+)*)"
     r"\s*\("
 )
-_OBJECT_INVARIANTS = {
-    "mbedtls_mpi": {
-        "size_field": "n",
-        "pointer_field": "p",
-        "relation": "size_positive_implies_pointer_non_null",
-    },
-}
 _IF_ELSE_RE = re.compile(
     r"\bif\s*\((?P<condition>[^)]*)\)\s*"
     r"\{(?P<then_body>[^{}]*)\}\s*"
@@ -334,7 +328,7 @@ def recover_semantic_constraints(
     *,
     trace_execution: TraceExecution | None,
     critical_analysis: CriticalBranchAnalysis | None,
-    constraint_representation: ConstraintRepresentation | None,
+    path_constraint_ir: PathConstraintIRSet | None,
     function_catalog: FunctionCatalog | None,
     sdg: SDG | None,
     code_model=None,
@@ -344,7 +338,7 @@ def recover_semantic_constraints(
         parsed_report,
         trace_execution,
         critical_analysis,
-        constraint_representation,
+        path_constraint_ir,
         function_catalog,
         sdg,
     )
@@ -738,7 +732,7 @@ def _summarize_function(
             fact.source_lines[0] if fact.source_lines else start_line,
         )
 
-    for subject, labels, line, expression in _switch_domains(
+    for subject, labels, line, expression, closed_world in _switch_domains(
         source,
         start_line,
     ):
@@ -751,6 +745,7 @@ def _summarize_function(
                 "domain": labels,
                 "folded": labels,
                 "source": "switch",
+                "closed_world": closed_world,
             },
             line,
         )
@@ -783,8 +778,10 @@ def _summarize_function(
                 "false_state": (
                     "non_null" if true_state == "null" else "null"
                 ),
+                "certainty": "possible",
             },
             line,
+            condition=expression,
         )
 
     for (
@@ -844,7 +841,11 @@ def _summarize_function(
         expression,
         payload,
         line,
-    ) in _object_invariant_facts(target, source):
+    ) in _object_invariant_facts(
+        target,
+        source,
+        function_name=entry.function_name,
+    ):
         append_fact(
             "object_invariant",
             subject,
@@ -1091,10 +1092,10 @@ def _same_function(
 def _switch_domains(
     source: dict[int, str],
     start_line: int,
-) -> list[tuple[str, list[str], int, str]]:
+) -> list[tuple[str, list[str], int, str, bool]]:
     lines = [source[line] for line in sorted(source)]
     text = "\n".join(lines)
-    result: list[tuple[str, list[str], int, str]] = []
+    result: list[tuple[str, list[str], int, str, bool]] = []
     for match in _SWITCH_RE.finditer(text):
         subject = _normalise_subject(match.group("expr"))
         if not subject:
@@ -1103,11 +1104,22 @@ def _switch_domains(
         if not segment:
             continue
         labels = []
+        has_default = False
         for case in _CASE_RE.finditer(segment):
             label = _normalise_expression(case.group("label"))
-            if label and label not in labels and label != "default":
+            if label == "default":
+                has_default = True
+            elif label and label not in labels:
                 labels.append(label)
-        if len(labels) < 2:
+        closed_world = bool(
+            labels
+            and not has_default
+            and (
+                len(labels) >= 2
+                or re.search(r"(?:->|\.)type$", subject)
+            )
+        )
+        if len(labels) < 2 and not closed_world:
             continue
         line = start_line + text.count("\n", 0, match.start())
         result.append((
@@ -1115,6 +1127,7 @@ def _switch_domains(
             labels,
             line,
             f"switch ({subject})",
+            closed_world,
         ))
     return result
 
@@ -1489,12 +1502,53 @@ def _container_state_effects(
 def _object_invariant_facts(
     target: FunctionTarget | None,
     source: dict[int, str],
+    *,
+    function_name: str = "",
 ) -> list[tuple[str, str, dict[str, Any], int]]:
-    if target is None:
-        return []
     text = " ".join(source.get(line, "") for line in sorted(source))
+    qualified_name = (
+        target.qualified_name if target is not None
+        else function_name
+    )
+    function_parts = qualified_name.replace("->", "::").split("::")
+    owner = function_parts[-2] if len(function_parts) >= 2 else ""
     result: list[tuple[str, str, dict[str, Any], int]] = []
-    for type_name, invariant in _OBJECT_INVARIANTS.items():
+    for type_name, invariant in OBJECT_INVARIANTS.items():
+        if invariant.get("kind") == "member_implication":
+            antecedent = str(invariant.get("antecedent_field") or "")
+            consequent = str(invariant.get("consequent_field") or "")
+            owner_matches = any(
+                type_name in str(name or "")
+                for name in (
+                    qualified_name,
+                    target.raw_function_name if target is not None else "",
+                    target.pdg_function_name if target is not None else "",
+                )
+            ) or type_name == owner
+            if (
+                not owner_matches
+                or not antecedent
+                or not consequent
+            ):
+                continue
+            expression = (
+                f"{antecedent} -> {consequent} != NULL"
+            )
+            result.append((
+                type_name,
+                expression,
+                {
+                    **invariant,
+                    "object": "this",
+                    "type_name": type_name,
+                },
+                target.start_line if target is not None else (
+                    min(source, default=0)
+                ),
+            ))
+            continue
+        if target is None:
+            continue
         parameter = re.search(
             rf"\b{re.escape(type_name)}\s*\*\s*"
             r"(?P<name>[A-Za-z_]\w*)",

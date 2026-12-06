@@ -34,6 +34,11 @@ from tree_sitter_backend.preprocess_cache import (
     get_preprocess_cache,
     preprocess_cache_stats,
 )
+from tree_sitter_backend.project_index import (
+    ProjectSyntaxIndex,
+    build_project_syntax_index,
+    discover_project_source_files,
+)
 from tree_sitter_backend.syntax import SyntaxNode, snapshot_tree
 from tree_sitter_backend.worker import build_index_isolated
 
@@ -54,8 +59,11 @@ __all__ = [
     "GraphNode",
     "MacroInvocation",
     "TypeContext",
+    "ProjectSyntaxIndex",
     "TreeSitterBackend",
     "build_index_isolated",
+    "build_project_syntax_index",
+    "discover_project_source_files",
     "default_compile_commands",
     "clear_preprocess_cache",
     "clear_graph_cache",

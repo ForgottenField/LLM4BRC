@@ -15,7 +15,7 @@ from typing import Any, Iterable
 
 from graph.pdg.models import PDGNode, SDG
 from pipeline.critical_branches import CriticalBranchAnalysis
-from pipeline.execution_constraints import ConstraintRepresentation
+from pipeline.path_constraint_ir import PathConstraintIRSet
 from pipeline.function_catalog import FunctionCatalog
 from pipeline.trace_path import TraceExecution
 
@@ -338,7 +338,7 @@ def build_bug_relevant_semantic_dependency_set(
     parsed_report,
     trace_execution: TraceExecution | None,
     critical_analysis: CriticalBranchAnalysis | None,
-    constraint_representation: ConstraintRepresentation | None,
+    path_constraint_ir: PathConstraintIRSet | None,
     function_catalog: FunctionCatalog | None,
     sdg: SDG | None,
 ) -> BugRelevantSemanticDependencySet:
@@ -348,7 +348,7 @@ def build_bug_relevant_semantic_dependency_set(
             parsed_report,
             trace_execution,
             critical_analysis,
-            constraint_representation,
+            path_constraint_ir,
         )
     state = _MutableDependencySet()
     node_queue: deque[tuple[str, str, str]] = deque()
@@ -369,7 +369,7 @@ def build_bug_relevant_semantic_dependency_set(
     )
     _add_stage4_constraints(
         state,
-        constraint_representation,
+        path_constraint_ir,
         node_queue,
         variable_queue,
     )
@@ -510,7 +510,7 @@ def _fallback_dependency_set(
     parsed_report,
     trace: TraceExecution | None,
     critical: CriticalBranchAnalysis | None,
-    constraints: ConstraintRepresentation | None,
+    path_constraints: PathConstraintIRSet | None,
 ) -> BugRelevantSemanticDependencySet:
     """Build a function-level fallback when no PDG/SDG is available."""
     state = _MutableDependencySet()
@@ -528,7 +528,7 @@ def _fallback_dependency_set(
     )
     _add_stage4_constraints(
         state,
-        constraints,
+        path_constraints,
         node_queue,
         variable_queue,
     )
@@ -675,13 +675,13 @@ def _add_critical_branches(
 
 def _add_stage4_constraints(
     state: _MutableDependencySet,
-    constraints: ConstraintRepresentation | None,
+    path_constraints: PathConstraintIRSet | None,
     node_queue: deque,
     variable_queue: deque,
 ) -> None:
-    if constraints is None:
+    if path_constraints is None:
         return
-    for item in constraints.path_constraints:
+    for item in path_constraints.path_constraints:
         variables = _variables_in_expression(item.condition)
         for variable in variables:
             state.add_variable(
@@ -701,12 +701,6 @@ def _add_stage4_constraints(
                 item.node_id,
                 f"stage4:{item.constraint_id}",
             ))
-    for item in constraints.state_transitions:
-        variable_queue.append((
-            item.function_name,
-            _normalise_variable(item.subject),
-            f"stage4_state:{item.transition_id}",
-        ))
 
 
 def _add_fault_variables(
@@ -831,6 +825,7 @@ def _process_call(
                 "caller": caller_name,
                 "callee": callee,
                 "file": node.expression,
+                "expression": node.expression,
                 "line": node.source_line,
                 "reason": "callee is not in the SDG",
             })

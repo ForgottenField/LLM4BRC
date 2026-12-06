@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Integrated Stage 1-7 analysis pipeline — the CLI entry point.
+"""Integrated Stage 1-5 analysis pipeline — the CLI entry point.
 
 The default execution path runs report parsing, project assembly, trace
 anchoring, critical-branch extraction, constraint solving, semantic recovery,
-critical-path coverage, and Stage 7 path feasibility. Every report result
+critical-path coverage, unified constraint extraction, and final path
+feasibility. Every report result
 contains per-stage timing and LLM token accounting.
-
-The former Stage 8-10 implementation remains available with
-``--legacy-stage8-10`` while its consumers are migrated.
 
 **This file is only the runner.**  The implementation lives in
 ``pipeline`` (see that package's ``__init__`` for the
@@ -97,11 +95,6 @@ from pipeline import (  # noqa: F401
     load_cfg_cache,
     load_sdg,
 )
-from pipeline import process_report  # noqa: F401
-from pipeline import (  # noqa: F401
-    _NO_PATH_STEP_KEYWORD,
-    _no_path_verdict,
-)
 from pipeline import (  # noqa: F401
     infer_entry_function,
     build_slice_mask,
@@ -129,7 +122,7 @@ _infer_entry_function = infer_entry_function
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            "Integrated Stage 1-7 analyzer (trace anchoring, constraints, "
+            "Integrated Stage 1-5 analyzer (trace anchoring, constraints, "
             "semantic recovery, path coverage, and feasibility). Single --report, or "
             "batch-scan a project's reports dir with "
             "--project / --projects-dir, or an arbitrary directory with --scan-dir."
@@ -161,14 +154,6 @@ def main():
              "call graph from the SDG.",
     )
     parser.add_argument("--cfg-cache", default=None, help="Path to CFG cache JSON file")
-    parser.add_argument("--max-path-attempts", type=int, default=10,
-                        help="Path-traversal threshold: max candidate paths to explore "
-                             "during POC verification before returning UNKNOWN; "
-                             "values above the hard cap of 10 are clamped "
-                             "(default: 10)")
-    parser.add_argument("--path-space", action="store_true",
-                        help="Print the full per-segment feasible-path-space ASCII "
-                             "tree (collection always runs and is serialized to JSON)")
     parser.add_argument("--output", default=None,
                         help="Results JSON path: the file itself for a single "
                              "--report run, or the DIRECTORY holding one "
@@ -201,8 +186,34 @@ def main():
         default=None,
         help="Provider API base URL override; config/api_key.json is used otherwise.",
     )
-    parser.add_argument("--llm-timeout", type=float, default=120.0,
-                        help="Per-request LLM timeout in seconds (default: 120).")
+    parser.add_argument(
+        "--llm-timeout",
+        type=float,
+        default=None,
+        help=(
+            "Optional per-request LLM timeout in seconds. By default no "
+            "client-side timeout is applied."
+        ),
+    )
+    parser.add_argument(
+        "--llm-thinking",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Override provider thinking mode for every LLM call. "
+            "Use --no-llm-thinking to disable reasoning when supported; "
+            "the default leaves the provider setting unchanged."
+        ),
+    )
+    parser.add_argument(
+        "--llm-reasoning-effort",
+        choices=("low", "medium", "high"),
+        default="low",
+        help=(
+            "Override provider reasoning effort when supported. "
+            "Defaults to low-thinking analysis for all LLM calls."
+        ),
+    )
     parser.add_argument("--results-root", default=None,
                         help="Root for timestamped run outputs (default: ./results).")
     parser.add_argument("--api-key-file", default=str(DEFAULT_API_KEY_FILE),
@@ -213,53 +224,202 @@ def main():
     parser.add_argument("--lite-graph-timeout", type=float, default=30.0,
                         help="Timeout in seconds for one isolated Tree-sitter "
                              "graph build (default: 30).")
+    parser.add_argument(
+        "--project-syntax-index",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Build or load a project-wide syntax-only Tree-sitter index before "
+            "on-demand call expansion (default: enabled)."
+        ),
+    )
+    parser.add_argument(
+        "--project-syntax-index-timeout",
+        type=float,
+        default=300.0,
+        help=(
+            "Timeout in seconds for each project syntax-index parser batch "
+            "(default: 300)."
+        ),
+    )
+    parser.add_argument(
+        "--project-syntax-index-chunk-size",
+        type=int,
+        default=256,
+        help=(
+            "Maximum source files in each isolated project syntax-index "
+            "batch (default: 256)."
+        ),
+    )
+    parser.add_argument(
+        "--project-syntax-index-parallelism",
+        type=int,
+        default=8,
+        help=(
+            "Maximum isolated project syntax-index batches parsed "
+            "concurrently (default: 8)."
+        ),
+    )
     parser.add_argument("--max-call-depth", type=int, default=3,
                         help="Maximum on-demand callee expansion depth during "
                              "Stage 3 (default: 3).")
-    parser.add_argument(
-        "--legacy-stage8-10",
-        action="store_true",
-        help="Run the transitional Stage 8-10 implementation instead of the "
-             "default integrated Stage 1-7 flow.",
-    )
     parser.add_argument("--max-patterns", type=int, default=200_000,
-                        help="Maximum Stage 6 path patterns to materialize.")
+                        help="Maximum Stage 3 path patterns to materialize.")
     parser.add_argument("--max-graph-states", type=int, default=200_000,
-                        help="Maximum Stage 6 CFG branch-state states.")
+                        help="Maximum Stage 3 CFG branch-state states.")
     parser.add_argument(
-        "--stage7-max-paths",
+        "--max-loop-iterations",
+        type=int,
+        default=2,
+        help=(
+            "Maximum sensitive-loop back-edge traversals per SCC during "
+            "Stage 3 path-space construction (default: 2)."
+        ),
+    )
+    parser.add_argument(
+        "--max-loop-paths-per-scc",
+        type=int,
+        default=64,
+        help=(
+            "Maximum unique branch-mask states retained per sensitive SCC "
+            "(default: 64)."
+        ),
+    )
+    parser.add_argument(
+        "--stage5-max-feasible-paths",
+        dest="stage5_max_feasible_paths",
+        type=int,
+        default=128,
+        help=(
+            "Hard cap for exact feasible paths before per-path verification; "
+            "exceeding it returns UNKNOWN (default: 128; 0 disables the cap)."
+        ),
+    )
+    parser.add_argument(
+        "--stage5-max-paths",
+        dest="stage5_max_paths",
         type=int,
         default=0,
         help=(
-            "Maximum exact paths selected by Stage 7; 0 explores the "
+            "Maximum exact paths selected by Stage 5; 0 explores the "
             "materialized feasible path space exhaustively."
         ),
     )
-    parser.add_argument("--stage7-votes", type=int, default=1,
-                        help="Deprecated compatibility option; Stage 7 now uses "
-                             "one dedicated solver call per selected path.")
-    parser.add_argument("--stage7-source-lines", type=int, default=60,
-                        help="Maximum source lines per function in a Stage 7 prompt.")
-    parser.add_argument("--stage7-semantic-limit", type=int, default=32,
-                        help="Maximum semantic constraints included per Stage 7 path.")
-    parser.add_argument("--stage7-select-only", action="store_true",
-                        help="Build the Stage 7 selection plan without LLM solving.")
+    parser.add_argument(
+        "--stage5-source-lines",
+        dest="stage5_source_lines", type=int, default=60,
+                        help="Maximum source lines per function in a Stage 5 prompt.")
+    parser.add_argument(
+        "--stage5-semantic-limit",
+        dest="stage5_semantic_limit", type=int, default=32,
+                        help="Maximum semantic constraints included per Stage 5 path.")
+    parser.add_argument(
+        "--stage5-llm-parallelism",
+        dest="stage5_llm_parallelism",
+        type=int,
+        default=2,
+        help=(
+            "Maximum independent Stage 5 paths analyzed concurrently "
+            "(default: 2)."
+        ),
+    )
+    parser.add_argument(
+        "--stage5-scout-first",
+        dest="stage5_scout_first",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Solve one representative path before parallel batches so its "
+            "UNSAT core can prune later paths (default: enabled)."
+        ),
+    )
+    parser.add_argument(
+        "--stage5-scout-min-paths",
+        dest="stage5_scout_min_paths",
+        type=int,
+        default=4,
+        help=(
+            "Minimum number of feasible paths before scout-first scheduling "
+            "is enabled (default: 4)."
+        ),
+    )
+    parser.add_argument(
+        "--stage5-split-constraint-construction",
+        dest="stage5_split_constraint_construction",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Solve constraints for all paths in a batch before running "
+            "construction validation for SAT paths (default: enabled)."
+        ),
+    )
+    parser.add_argument(
+        "--stage4-semantic-cases-per-batch",
+        dest="stage4_semantic_cases_per_batch",
+        type=int,
+        default=6,
+        help=(
+            "Maximum semantic cases in one Stage 4 fact-extraction "
+            "LLM request (default: 6)."
+        ),
+    )
+    parser.add_argument(
+        "--stage4-semantic-parallelism",
+        dest="stage4_semantic_parallelism",
+        type=int,
+        default=3,
+        help=(
+            "Maximum Stage 4 semantic fact batches analyzed concurrently "
+            "(default: 3)."
+        ),
+    )
+    parser.add_argument(
+        "--stage4-semantic-categories",
+        dest="stage4_semantic_categories",
+        default="call_memory",
+        help=(
+            "Comma-separated Stage 4 LLM categories; defaults to "
+            "call_memory. Available categories: call_memory, state_value, "
+            "lifecycle_temporal."
+        ),
+    )
+    parser.add_argument(
+        "--stage5-select-only",
+        dest="stage5_select_only", action="store_true",
+                        help="Build the final Stage 5 plan without LLM solving.")
+    parser.add_argument(
+        "--generate-poc",
+        action="store_true",
+        help=(
+            "After a Stage 5 TP verdict, optionally generate and simulate a "
+            "PoC as debugging evidence. Disabled by default; PoC results do "
+            "not change the Stage 5 verdict."
+        ),
+    )
+    parser.add_argument(
+        "--poc-max-rounds",
+        type=int,
+        default=3,
+        help="Maximum optional PoC simulation/refinement rounds (default: 3).",
+    )
+    parser.add_argument(
+        "--cache-prewarm-only",
+        action="store_true",
+        help=(
+            "Run only Stages 1-2 to build reusable graph and project syntax "
+            "caches, then stop before Stage 3."
+        ),
+    )
     parser.add_argument(
         "--no-unsat-core-reuse",
         action="store_true",
         help="Disable reuse of previously proven deterministic unsat cores.",
     )
     parser.add_argument(
-        "--stage4-llm-votes",
-        type=int,
-        default=1,
-        help="Stage 4 LLM solver calls (default: 1).",
-    )
-    parser.add_argument(
         "--semantic-llm-candidates",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Ask the configured LLM for candidate Stage 5 facts on unresolved "
+        help="Ask the configured LLM for candidate Stage 4 facts on unresolved "
              "calls, external APIs, and complex side effects.",
     )
     parser.add_argument(
@@ -303,11 +463,6 @@ def main():
         help="Delete the preprocessing cache and exit.",
     )
     parser.add_argument(
-        "--no-graph-cache",
-        action="store_true",
-        help="Disable persistent Tree-sitter graph and call-graph caching.",
-    )
-    parser.add_argument(
         "--graph-cache-dir",
         default=None,
         help="Base cache directory for graph artifacts. Defaults to "
@@ -341,11 +496,8 @@ def main():
         help="Project source root used to filter --list-graph-cache.",
     )
     args = parser.parse_args()
-    args.stage7_votes = 1
     args.unsat_core_reuse = not args.no_unsat_core_reuse
-    args.pipeline_version = (
-        "legacy-stage8-10" if args.legacy_stage8_10 else "stage1-7"
-    )
+    args.pipeline_version = "stage1-5"
 
     configure_preprocess_cache(
         enabled=not args.no_preprocess_cache,
@@ -355,7 +507,7 @@ def main():
     )
     cache_settings = get_preprocess_cache().settings
     configure_graph_cache(
-        enabled=not args.no_graph_cache,
+        enabled=True,
         cache_dir=args.graph_cache_dir,
         max_gb=args.graph_cache_max_gb,
         max_age_days=args.graph_cache_max_age_days,
@@ -424,6 +576,11 @@ def main():
         "provider": args.provider,
         "model": args.model or provider_spec(args.provider).default_model,
         "pipeline_version": args.pipeline_version,
+        "optional_poc_generation": {
+            "enabled": bool(args.generate_poc),
+            "max_rounds": int(args.poc_max_rounds),
+            "affects_verdict": False,
+        },
         "report_count": len(reports),
         "preprocess_cache": {
             "enabled": not args.no_preprocess_cache,
@@ -432,7 +589,7 @@ def main():
             "max_age_days": args.preprocess_cache_max_age_days,
         },
         "graph_cache": {
-            "enabled": not args.no_graph_cache,
+            "enabled": True,
             "directory": str(graph_cache_settings.root),
             "max_gb": args.graph_cache_max_gb,
             "max_age_days": args.graph_cache_max_age_days,

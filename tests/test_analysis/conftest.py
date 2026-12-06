@@ -9,10 +9,10 @@ import pytest
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
-# Source corpora + their CSA reports live OUTSIDE the repo (see CLAUDE.md
-# "Data artifacts"); ``run_path_selection.DEFAULT_PROJECTS_DIR`` is the same
-# default.  Tests that need a corpus skip — rather than fail — without it, so
-# the suite stays green on a machine that only has the small in-repo fixtures.
+# Source corpora and their CSA reports live outside the repository. The default
+# below matches the pipeline CLI. Tests that need a corpus skip rather than fail
+# without it, so the suite stays green on a machine that only has in-repo
+# fixtures.
 PROJECTS_DIR = Path(
     os.environ.get("CSA_PROJECTS_DIR") or Path.home() / "csa_reports" / "project"
 )

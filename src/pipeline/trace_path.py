@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +80,7 @@ class TraceAnchor:
     file: str
     line: int
     description: str
+    callee: str = ""
     function_name: str = ""
     function_id: str = ""
     report_function: str = ""
@@ -102,6 +103,7 @@ class TraceAnchor:
             "local_file": self.local_file,
             "line": self.line,
             "description": self.description,
+            "callee": self.callee,
             "function_name": self.function_name,
             "function_id": self.function_id,
             "report_function": self.report_function,
@@ -134,6 +136,7 @@ class BranchAnchor:
     function_id: str
     condition: str
     direction: bool | None
+    description: str = ""
     switch_target: SwitchTarget | None = None
     line_jump_target: LineJumpTarget | None = None
     event_kinds: tuple[str, ...] = ()
@@ -153,6 +156,7 @@ class BranchAnchor:
             "function_id": self.function_id,
             "condition": self.condition,
             "direction": self.direction,
+            "description": self.description,
             "switch_target": (
                 self.switch_target.to_dict()
                 if self.switch_target is not None else None
@@ -192,6 +196,10 @@ class ExecutedCodeRegion:
     call_line: int = 0
     call_depth: int = 0
     branch_interpretation: str = "reported"
+    trace_anchor_count: int = 0
+    trace_end_line: int = 0
+    trace_call_lines: tuple[int, ...] = ()
+    trace_branch_lines: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -214,6 +222,10 @@ class ExecutedCodeRegion:
             "call_line": self.call_line,
             "call_depth": self.call_depth,
             "branch_interpretation": self.branch_interpretation,
+            "trace_anchor_count": self.trace_anchor_count,
+            "trace_end_line": self.trace_end_line,
+            "trace_call_lines": list(self.trace_call_lines),
+            "trace_branch_lines": list(self.trace_branch_lines),
         }
 
 
@@ -232,6 +244,8 @@ class TraceExecution:
     branch_coverage: dict[str, int] = field(default_factory=dict)
     origin_coverage: dict[str, int] = field(default_factory=dict)
     unknown_branches: int = 0
+    graph_expansion: dict[str, Any] | None = None
+    connectivity: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -256,7 +270,65 @@ class TraceExecution:
             "branch_coverage": dict(self.branch_coverage),
             "origin_coverage": dict(self.origin_coverage),
             "unknown_branches": self.unknown_branches,
+            "graph_expansion": (
+                dict(self.graph_expansion)
+                if self.graph_expansion is not None else None
+            ),
+            "connectivity": (
+                dict(self.connectivity)
+                if self.connectivity is not None else None
+            ),
         }
+
+
+def target_pdg_name(target: FunctionTarget, sdg: SDG) -> str:
+    """Return the SDG name associated with one catalog target."""
+    if target.pdg_function_name in sdg.pdgs:
+        return target.pdg_function_name
+    pdg = sdg.get_pdg(target.qualified_name)
+    return pdg.function_name if pdg is not None else ""
+
+
+def anchor_pdg_name(
+    anchor: TraceAnchor,
+    catalog: FunctionCatalog,
+    sdg: SDG,
+) -> str:
+    """Resolve one report anchor to its function name in the SDG."""
+    target = catalog.target(anchor.function_id)
+    if target is not None:
+        name = target_pdg_name(target, sdg)
+        if name:
+            return name
+    pdg = sdg.get_pdg(anchor.function_name)
+    return pdg.function_name if pdg is not None else ""
+
+
+def trace_executed_nodes(
+    trace: TraceExecution,
+    catalog: FunctionCatalog,
+    sdg: SDG,
+) -> dict[str, set[str]]:
+    """Return PDG nodes reached by the anchored and expanded trace."""
+    executed: dict[str, set[str]] = {}
+    for region in trace.regions:
+        target = catalog.target(region.function_id)
+        if target is None or target.graph is None:
+            continue
+        pdg_name = target_pdg_name(target, sdg)
+        if not pdg_name:
+            continue
+        reached = set(region.reachable_blocks)
+        executed.setdefault(pdg_name, set()).update(
+            node.node_id
+            for node in target.graph.nodes
+            if node.block_id in reached
+        )
+    for anchor in trace.anchors:
+        pdg_name = anchor_pdg_name(anchor, catalog, sdg)
+        if pdg_name:
+            executed.setdefault(pdg_name, set()).update(anchor.pdg_node_ids)
+    return executed
 
 
 def build_trace_execution(
@@ -420,6 +492,7 @@ def build_trace_execution(
             file=event_file,
             line=line,
             description=description,
+            callee=str(getattr(event, "callee", "") or ""),
             function_name=function,
             function_id=function_id,
             report_function=report_function,
@@ -456,6 +529,7 @@ def build_trace_execution(
                 function_id=function_id,
                 condition=condition or description,
                 direction=direction,
+                description=description,
                 switch_target=switch_target,
                 line_jump_target=line_jump_target,
                 event_kinds=(kind,),
@@ -466,6 +540,7 @@ def build_trace_execution(
     all_fragments: dict[str, list[str]] = {}
     unknown_branches: set[tuple[str, str, int]] = set()
     graphs = _function_graphs(lite_graph)
+    trace_depths = _trace_depths_by_function(anchors)
     block_decision_candidates: dict[
         tuple[str, int], tuple[
             set[bool | SwitchTarget | LineJumpTarget], int, str,
@@ -531,6 +606,40 @@ def build_trace_execution(
             group_key
         ]
         graph = catalog_graph
+        trace_end_line = _trace_end_line_for_function(
+            function_anchors,
+            anchors,
+        )
+        trace_call_lines = tuple(sorted({
+            anchor.line
+            for anchor in function_anchors
+            if anchor.line > 0
+            and (
+                anchor.callee
+                or "calling " in anchor.description.lower()
+            )
+        }))
+        trace_branch_lines = tuple(sorted({
+            anchor.line
+            for anchor in function_anchors
+            if anchor.line > 0
+            and (
+                anchor.event_kind == "control"
+                or anchor.direction is not None
+                or anchor.switch_target is not None
+                or anchor.line_jump_target is not None
+            )
+        }))
+        trace_call_depth = min(
+            (
+                trace_depths.get((
+                    anchor.function_id or anchor.function_name,
+                    anchor.event_number,
+                ), 0)
+                for anchor in function_anchors
+            ),
+            default=0,
+        )
         if graph is None:
             graph = _find_graph(
                 graphs,
@@ -556,6 +665,10 @@ def build_trace_execution(
                 function_anchors,
                 code_model,
                 target=target,
+                trace_end_line=trace_end_line,
+                trace_call_lines=trace_call_lines,
+                trace_branch_lines=trace_branch_lines,
+                trace_call_depth=trace_call_depth,
             )
             for anchor in function_anchors:
                 if (
@@ -593,6 +706,10 @@ def build_trace_execution(
                 code_model,
                 target=target,
                 function_id=function_id,
+                trace_end_line=trace_end_line,
+                trace_call_lines=trace_call_lines,
+                trace_branch_lines=trace_branch_lines,
+                trace_call_depth=trace_call_depth,
             )
             unknown_branches.update(
                 (local_file, function, line)
@@ -603,10 +720,12 @@ def build_trace_execution(
             all_executed.setdefault(local_file, {})[line] = text
         all_fragments.setdefault(local_file, []).extend(region.code_fragments)
 
-    attached_branches = _attach_branch_blocks(
-        _coalesce_branch_anchors(branch_anchors),
-        graphs,
-        function_catalog,
+    attached_branches = _coalesce_bound_branch_anchors(
+        _attach_branch_blocks(
+            _coalesce_branch_anchors(branch_anchors),
+            graphs,
+            function_catalog,
+        )
     )
     branch_anchors = [
         anchor for anchor in attached_branches
@@ -754,6 +873,10 @@ def _region_from_cfg(
     *,
     target: FunctionTarget | None = None,
     function_id: str = "",
+    trace_end_line: int = 0,
+    trace_call_lines: tuple[int, ...] = (),
+    trace_branch_lines: tuple[int, ...] = (),
+    trace_call_depth: int = 0,
 ) -> ExecutedCodeRegion:
     blocks = {block.block_id: block for block in graph.basic_blocks}
     nodes_by_block: dict[int, list] = {}
@@ -770,12 +893,14 @@ def _region_from_cfg(
         block_id = stack.pop()
         if block_id in reached or block_id not in blocks:
             continue
+        if (
+            trace_end_line > 0
+            and blocks[block_id].start_line > trace_end_line
+        ):
+            continue
         reached.add(block_id)
         block_order.append(block_id)
         edges = outgoing.get(block_id, [])
-        if len(edges) < 2:
-            stack.extend(edge.target_block for edge in edges)
-            continue
         branch_lines = _block_control_lines(
             nodes_by_block.get(block_id, ())
         )
@@ -798,6 +923,9 @@ def _region_from_cfg(
             if matching:
                 stack.extend(edge.target_block for edge in matching)
                 continue
+        if len(edges) < 2:
+            stack.extend(edge.target_block for edge in edges)
+            continue
         unknown_lines.update(
             branch_lines or _block_source_lines(
                 blocks[block_id], nodes_by_block.get(block_id, ()),
@@ -808,8 +936,10 @@ def _region_from_cfg(
     reachable_lines = sorted({
         line
         for block_id in reached
-        for line in _block_source_lines(
-            blocks[block_id], nodes_by_block.get(block_id, ()),
+        for line in _block_source_lines_until(
+            blocks[block_id],
+            nodes_by_block.get(block_id, ()),
+            trace_end_line,
         )
         if line > 0
     })
@@ -831,7 +961,15 @@ def _region_from_cfg(
         if node.block_id in reached
         and node.kind not in {"entry"}
         and node.text
+        and (
+            trace_end_line <= 0
+            or node.line <= trace_end_line
+        )
     ))
+    unknown_lines = {
+        line for line in unknown_lines
+        if trace_end_line <= 0 or line <= trace_end_line
+    }
     return ExecutedCodeRegion(
         file=local_file,
         function_name=graph.function,
@@ -847,6 +985,11 @@ def _region_from_cfg(
         cfg_matched=True,
         unknown_branches=len(unknown_lines),
         unknown_branch_lines=tuple(sorted(unknown_lines)),
+        trace_anchor_count=len(anchors),
+        trace_end_line=trace_end_line,
+        trace_call_lines=trace_call_lines,
+        trace_branch_lines=trace_branch_lines,
+        call_depth=trace_call_depth,
     )
 
 
@@ -858,6 +1001,10 @@ def _region_without_cfg(
     code_model,
     *,
     target: FunctionTarget | None = None,
+    trace_end_line: int = 0,
+    trace_call_lines: tuple[int, ...] = (),
+    trace_branch_lines: tuple[int, ...] = (),
+    trace_call_depth: int = 0,
 ) -> ExecutedCodeRegion:
     lines = sorted({anchor.line for anchor in anchors if anchor.line > 0})
     if lines:
@@ -901,6 +1048,11 @@ def _region_without_cfg(
         cfg_matched=False,
         unknown_branches=1,
         unknown_branch_lines=tuple(branch_lines) or (0,),
+        trace_anchor_count=len(anchors),
+        trace_end_line=trace_end_line,
+        trace_call_lines=trace_call_lines,
+        trace_branch_lines=trace_branch_lines,
+        call_depth=trace_call_depth,
     )
 
 
@@ -945,9 +1097,17 @@ def _attach_branch_blocks(
                 else set()
             )
             catalog_sites = (
-                target.control_sites(anchor.line)
+                target.nearest_control_sites(anchor.line)
                 if target is not None else ()
             )
+            if len(catalog_sites) > 1 and target is not None:
+                condition_sites = _matching_control_sites(
+                    target,
+                    catalog_sites,
+                    anchor.condition,
+                )
+                if len(condition_sites) == 1:
+                    catalog_sites = condition_sites
             if len(jump_blocks) == 1:
                 control_block = next(iter(jump_blocks))
             elif len(catalog_sites) == 1:
@@ -1029,6 +1189,7 @@ def _attach_branch_blocks(
             function_id=anchor.function_id,
             condition=anchor.condition,
             direction=anchor.direction,
+            description=anchor.description,
             switch_target=anchor.switch_target,
             line_jump_target=anchor.line_jump_target,
             event_kinds=anchor.event_kinds,
@@ -1040,6 +1201,46 @@ def _attach_branch_blocks(
             candidate_blocks=candidate_blocks,
         ))
     return result
+
+
+def _matching_control_sites(
+    target: FunctionTarget,
+    sites: tuple,
+    condition: str,
+) -> tuple:
+    wanted = _normalise_condition(condition)
+    if not wanted or target.graph is None:
+        return sites
+    nodes = {
+        node.node_id: node
+        for node in target.graph.nodes
+    }
+    exact = tuple(
+        site for site in sites
+        if (
+            (node := nodes.get(site.node_id)) is not None
+            and _normalise_condition(node.text) == wanted
+        )
+    )
+    if exact:
+        return exact
+    contained = tuple(
+        site for site in sites
+        if (
+            wanted
+            and (
+                wanted in _normalise_condition(
+                    nodes[site.node_id].text
+                )
+                if site.node_id in nodes else False
+            )
+        )
+    )
+    return contained or sites
+
+
+def _normalise_condition(value: str) -> str:
+    return re.sub(r"\s+", "", value or "")
 
 
 def _coalesce_branch_anchors(
@@ -1059,6 +1260,11 @@ def _coalesce_branch_anchors(
         ), []).append(anchor)
     result: list[BranchAnchor] = []
     for group in grouped.values():
+        control_anchors = [
+            anchor for anchor in group
+            if "control" in anchor.event_kinds
+        ]
+        direction_sources = control_anchors or group
         targets = {
             (
                 anchor.direction
@@ -1069,7 +1275,7 @@ def _coalesce_branch_anchors(
                     else anchor.line_jump_target
                 )
             )
-            for anchor in group
+            for anchor in direction_sources
             if (
                 anchor.direction is not None
                 or anchor.switch_target is not None
@@ -1086,7 +1292,7 @@ def _coalesce_branch_anchors(
         )
         representative = next(
             (
-                anchor for anchor in group
+                anchor for anchor in direction_sources
                 if (
                     anchor.direction == direction
                     and anchor.switch_target == switch_target
@@ -1106,6 +1312,7 @@ def _coalesce_branch_anchors(
             function_id=representative.function_id,
             condition=representative.condition,
             direction=direction,
+            description=representative.description,
             switch_target=switch_target,
             line_jump_target=line_jump_target,
             event_kinds=event_kinds,
@@ -1116,6 +1323,77 @@ def _coalesce_branch_anchors(
             })),
         ))
     return result
+
+
+def _coalesce_bound_branch_anchors(
+    anchors: list[BranchAnchor],
+) -> list[BranchAnchor]:
+    """Merge source-line fragments that bind to the same CFG decision.
+
+    Report adapters sometimes emit two anchors for one multiline condition:
+    one for the branch decision and one for a highlighted call inside the
+    condition.  After CFG binding they share the control block and selected
+    edge.  Keep the complete condition as the authoritative constraint and
+    retain the shorter fragment only as an event-kind annotation.
+    """
+    grouped: dict[tuple[Any, ...], list[BranchAnchor]] = {}
+    unbound: list[BranchAnchor] = []
+    for anchor in anchors:
+        if anchor.control_block is None:
+            unbound.append(anchor)
+            continue
+        jump = (
+            anchor.direction
+            if anchor.direction is not None
+            else (
+                anchor.switch_target
+                if anchor.switch_target is not None
+                else anchor.line_jump_target
+            )
+        )
+        grouped.setdefault((
+            str(Path(anchor.file).resolve()) if anchor.file else "",
+            anchor.function_id or anchor.function_name,
+            int(anchor.control_block),
+            repr(jump),
+            tuple(anchor.selected_blocks),
+            tuple(anchor.excluded_blocks),
+        ), []).append(anchor)
+
+    result = list(unbound)
+    for group in grouped.values():
+        representative = max(
+            group,
+            key=lambda anchor: (
+                "control" in anchor.event_kinds,
+                len(_normalise_condition(anchor.condition)),
+                -anchor.line,
+            ),
+        )
+        same_line_groups = {
+            (
+                _normalise_condition(anchor.condition),
+                anchor.direction,
+                anchor.switch_target,
+                anchor.line_jump_target,
+            )
+            for anchor in group
+        }
+        if len(same_line_groups) <= 1:
+            result.extend(group)
+            continue
+        result.append(replace(
+            representative,
+            event_kinds=tuple(sorted({
+                kind for anchor in group for kind in anchor.event_kinds
+            })),
+            candidate_blocks=tuple(sorted({
+                block
+                for anchor in group
+                for block in anchor.candidate_blocks
+            })),
+        ))
+    return sorted(result, key=lambda anchor: anchor.event_number)
 
 
 def _event_kind(event) -> str:
@@ -1416,6 +1694,114 @@ def _block_source_lines(block, nodes) -> set[int]:
     return {block.start_line} if block.start_line > 0 else set()
 
 
+def _block_source_lines_until(
+    block,
+    nodes,
+    end_line: int,
+) -> set[int]:
+    """Source lines owned by a block, bounded by a report-trace cutoff."""
+    if end_line <= 0:
+        return _block_source_lines(block, nodes)
+    lines: set[int] = set()
+    for node in nodes:
+        if node.line <= 0 or node.kind == "entry" or node.line > end_line:
+            continue
+        if node.kind == "control":
+            lines.update(range(
+                node.line,
+                max(node.line, node.end_line) + 1,
+            ))
+        elif node.kind == "case":
+            lines.add(node.line)
+        else:
+            lines.update(range(
+                node.line,
+                max(node.line, node.end_line or node.line) + 1,
+            ))
+    if lines:
+        return lines
+    if 0 < block.start_line <= end_line:
+        return {block.start_line}
+    return set()
+
+
+def _trace_end_line_for_function(
+    function_anchors: list[TraceAnchor],
+    all_anchors: list[TraceAnchor],
+) -> int:
+    """Return the source line after which a function is no longer on the trace."""
+    if not function_anchors:
+        return 0
+    ordered = sorted(all_anchors, key=lambda anchor: anchor.event_number)
+    position = {
+        anchor.event_number: index
+        for index, anchor in enumerate(ordered)
+    }
+    last = max(function_anchors, key=lambda anchor: anchor.event_number)
+    if last.event_kind == "report":
+        return last.matched_line or last.line
+    last_index = position.get(last.event_number)
+    if last_index is None or last_index + 1 >= len(ordered):
+        return 0
+    following = ordered[last_index + 1]
+    if (
+        last.event_kind == "call"
+        and following.function_id != last.function_id
+    ):
+        return last.matched_line or last.line
+    return 0
+
+
+def _trace_depths_by_function(
+    anchors: list[TraceAnchor],
+) -> dict[tuple[str, int], int]:
+    """Infer call depth per anchor from the report's call/return sequence."""
+    result: dict[tuple[str, int], int] = {}
+    stack: list[tuple[str, int]] = []
+    previous_depth = 0
+    for anchor in anchors:
+        key = anchor.function_id or anchor.function_name
+        if not key:
+            result[(key, anchor.event_number)] = previous_depth
+            continue
+        if not stack:
+            stack.append((key, 0))
+            depth = 0
+        elif stack[-1][0] == key:
+            depth = stack[-1][1]
+        elif anchor.event_kind == "return":
+            matching = next(
+                (
+                    index for index in range(len(stack) - 1, -1, -1)
+                    if stack[index][0] == key
+                ),
+                None,
+            )
+            if matching is not None:
+                del stack[matching + 1:]
+                depth = stack[matching][1]
+            else:
+                depth = max(0, previous_depth - 1)
+                stack = [(key, depth)]
+        else:
+            matching = next(
+                (
+                    index for index in range(len(stack) - 1, -1, -1)
+                    if stack[index][0] == key
+                ),
+                None,
+            )
+            if matching is not None:
+                del stack[matching + 1:]
+                depth = stack[matching][1]
+            else:
+                depth = previous_depth + 1
+                stack.append((key, depth))
+        result[(key, anchor.event_number)] = depth
+        previous_depth = depth
+    return result
+
+
 def _code_dict(
     code_model,
     local_file: Path,
@@ -1454,5 +1840,8 @@ __all__ = [
     "ExecutedCodeRegion",
     "TraceAnchor",
     "TraceExecution",
+    "anchor_pdg_name",
     "build_trace_execution",
+    "target_pdg_name",
+    "trace_executed_nodes",
 ]

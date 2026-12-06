@@ -4,14 +4,12 @@ from services.semantic_service import SemanticAnalysisService
 from services.report_context_service import ReportContextService
 from services.constraint_completion_service import ConstraintCompletionService
 from services.entry_closure_service import EntryClosureService
-from services.path_selection_service import PathSelectionService
 
 __all__ = [
     "SemanticAnalysisService",
     "ReportContextService",
     "ConstraintCompletionService",
     "EntryClosureService",
-    "PathSelectionService",
 ]
 
 

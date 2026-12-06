@@ -113,6 +113,36 @@ class FunctionTarget:
     def control_sites(self, line: int) -> tuple[ControlSite, ...]:
         return self.control_sites_by_line.get(line, ())
 
+    def nearest_control_sites(
+        self,
+        line: int,
+        *,
+        window: int = _NEAR_LINE_WINDOW,
+    ) -> tuple[ControlSite, ...]:
+        """Resolve report lines inside a control statement to its control site."""
+        exact = self.control_sites(line)
+        if exact:
+            return exact
+        containing = tuple(
+            site for sites in self.control_sites_by_line.values()
+            for site in sites
+            if (
+                site.statement_start_line
+                <= line
+                <= max(site.statement_end_line, site.line)
+            )
+        )
+        if containing:
+            return containing
+        for distance in range(1, max(1, window) + 1):
+            previous = self.control_sites(line - distance)
+            if previous:
+                return previous
+            following = self.control_sites(line + distance)
+            if following:
+                return following
+        return ()
+
     def source_bindings(self, line: int) -> tuple[SourceCFGBinding, ...]:
         return self.source_bindings_by_line.get(line, ())
 
@@ -266,7 +296,7 @@ class FunctionCatalog:
         *,
         code_model=None,
     ) -> FunctionTarget:
-        """Build and register a function target discovered during Stage 3."""
+        """Build and register a function target discovered during Stage 2."""
         existing = self.targets.get(function.function_id)
         if existing is not None:
             return existing
@@ -453,7 +483,14 @@ def build_function_catalog(
                     status = "near_line"
                 else:
                     status = "function_only"
-                control_sites = target.control_sites(line)
+                control_sites = (
+                    target.nearest_control_sites(line)
+                    if isinstance(
+                        getattr(event, "branch_condition", None),
+                        bool,
+                    )
+                    else target.control_sites(line)
+                )
                 source_bindings = target.source_bindings(line)
                 if matched_line not in {None, line}:
                     source_bindings = _merge_source_bindings(

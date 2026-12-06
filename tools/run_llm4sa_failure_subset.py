@@ -39,11 +39,11 @@ def _parser() -> argparse.ArgumentParser:
         help="Maximum reports to run after start-index; 0 means all.",
     )
     parser.add_argument(
-        "--stage7-max-paths",
+        "--stage5-max-paths",
         type=int,
         default=0,
         help=(
-            "Maximum Stage 7 paths; 0 uses exhaustive unsat-core-guided "
+            "Maximum Stage 5 paths; 0 uses exhaustive unsat-core-guided "
             "exploration."
         ),
     )
@@ -118,8 +118,8 @@ def _run_one(row: dict[str, str], args) -> dict[str, str]:
         str(summary_path),
         "--results-root",
         str(args.output_root / "runs"),
-        "--stage7-max-paths",
-        str(args.stage7_max_paths),
+        "--stage5-max-paths",
+        str(args.stage5_max_paths),
     ]
     started = time.time()
     try:
@@ -171,7 +171,7 @@ def _run_one(row: dict[str, str], args) -> dict[str, str]:
             "report_file": row["report"],
             "finding": "",
             "algorithm": "llm4brc",
-            "pipeline_version": "stage1-7",
+            "pipeline_version": "stage1-5",
             "project": row["project"],
             "entry_function": "",
             "bug_type": "",

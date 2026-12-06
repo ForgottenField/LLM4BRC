@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from typing import Iterable
+from typing import Any, Iterable
 
 from graph.pdg.models import SDG
 from pipeline.semantic_dependencies import BugRelevantSemanticDependencySet
@@ -130,6 +130,17 @@ def normalize_semantic_facts(
     for (function_name, callee, line), group in contract_groups.items():
         inputs: list[str] = []
         outputs: list[str] = []
+        merged_lists: dict[str, list[str]] = {
+            key: []
+            for key in (
+                "preconditions",
+                "memory_reads",
+                "memory_writes",
+                "side_effects",
+                "platform_assumptions",
+            )
+        }
+        extra_payload: dict[str, Any] = {}
         for fact in group:
             for name in fact.payload.get("inputs", ()):
                 if name not in inputs:
@@ -137,6 +148,26 @@ def normalize_semantic_facts(
             for name in fact.payload.get("outputs", ()):
                 if name not in outputs:
                     outputs.append(name)
+            for key, values in merged_lists.items():
+                for value in fact.payload.get(key) or ():
+                    text = str(value)
+                    if text and text not in values:
+                        values.append(text)
+            for key in (
+                "external_contract",
+                "llm_inferred",
+                "contract_kind",
+                "return_expression",
+                "return_domain",
+                "purity",
+                "certainty",
+                "condition_embedded",
+                "path_guard_contract",
+                "reasoning",
+            ):
+                value = fact.payload.get(key)
+                if value not in (None, "", (), []) and key not in extra_payload:
+                    extra_payload[key] = value
         if len(group) > 1:
             stats["contracts_merged"] += len(group) - 1
         candidate = any(
@@ -153,10 +184,25 @@ def normalize_semantic_facts(
             subject=callee,
             predicate=f"inputs={inputs};outputs={outputs}",
             expression=group[0].expression,
+            condition=next(
+                (fact.condition for fact in group if fact.condition),
+                "",
+            ),
+            modality=(
+                "must"
+                if any(fact.modality == "must" for fact in group)
+                else "may"
+            ),
             payload={
                 "callee": callee,
                 "inputs": inputs,
                 "outputs": outputs,
+                **{
+                    key: values
+                    for key, values in merged_lists.items()
+                    if values
+                },
+                **extra_payload,
                 **({"candidate": True} if candidate else {}),
                 **(
                     {"evidence_refs": evidence_refs}
@@ -265,7 +311,11 @@ def _validation_problem(
             return "temporal endpoint is missing from the dependency graph"
         if before_refs and after_refs and before_refs == after_refs:
             return "temporal self edge"
-    if fact.kind == "call_contract" and sdg is not None:
+    if (
+        fact.kind == "call_contract"
+        and sdg is not None
+        and not fact.payload.get("external_contract")
+    ):
         callee = fact.payload.get("callee") or fact.subject
         if callee and not (
             sdg.get_pdg(callee) is not None
@@ -379,6 +429,13 @@ def _dedupe_key(fact: SemanticFact) -> tuple:
             fact.function_name,
             fact.subject,
             fact.payload.get("callee"),
+            str(fact.payload.get("memory_access") or ""),
+            tuple(sorted(str(item) for item in (
+                fact.payload.get("memory_reads") or ()
+            ))),
+            tuple(sorted(str(item) for item in (
+                fact.payload.get("memory_writes") or ()
+            ))),
         )
     return (
         fact.kind,
@@ -395,6 +452,29 @@ def _merge_facts(left: SemanticFact, right: SemanticFact) -> SemanticFact:
         key: value for key, value in right.payload.items()
         if key not in payload
     })
+    if left.kind == "memory_effect":
+        for key in ("memory_reads", "memory_writes"):
+            values = list(dict.fromkeys((
+                *(
+                    left.payload.get(key)
+                    if isinstance(left.payload.get(key), list)
+                    else ()
+                ),
+                *(
+                    right.payload.get(key)
+                    if isinstance(right.payload.get(key), list)
+                    else ()
+                ),
+            )))
+            if values:
+                payload[key] = values
+        detailed: list[dict] = []
+        for fact in (left, right):
+            for item in fact.payload.get("memory_accesses") or ():
+                if isinstance(item, dict) and item not in detailed:
+                    detailed.append(dict(item))
+        if detailed:
+            payload["memory_accesses"] = detailed
     return SemanticFact(
         **{
             **left.__dict__,

@@ -101,9 +101,11 @@ _FATAL_GUARDS: tuple[tuple[str, str], ...] = (
     ("ABSL_CHECK", "absl CHECK 族：失败即 FATAL 终止（无条件编译）"),
     ("GOOGLE_CHECK", "glog/absl CHECK 别名：失败即 FATAL 终止"),
     ("CHECK", "glog/absl CHECK 族：失败即 FATAL 终止（无条件编译）"),
+    ("GPR_ASSERT", "gRPC GPR_ASSERT：失败即终止"),
     ("FAISS_THROW_IF_NOT_FMT", "FaissAssert.h：失败即抛异常，本函数内其后语句不可达"),
     ("FAISS_THROW_IF_NOT_MSG", "FaissAssert.h：失败即抛异常，本函数内其后语句不可达"),
     ("FAISS_THROW_IF_NOT", "FaissAssert.h：失败即抛异常，本函数内其后语句不可达"),
+    ("ASSERT_HOST", "Tesseract ASSERT_HOST：失败即终止"),
 )
 
 # `(?![_A-Z])` keeps `CHECK` from matching `CHECK_EQ`/`DCHECK` (and ABSL_CHECK
@@ -168,6 +170,23 @@ def _first_arg(text: str, open_idx: int) -> str | None:
         elif ch == "," and depth == 0:
             return inner[:i].strip()
     return inner.strip()
+
+
+def fatal_guard_condition(line: str) -> tuple[str, str] | None:
+    """Return ``(macro, first_argument)`` for a supported fatal guard."""
+    match = _FATAL_GUARD_RE.search(line or "")
+    if match is None:
+        return None
+    open_idx = match.end() - 1
+    condition = _first_arg(line, open_idx)
+    if not condition:
+        return None
+    return match.group(1), condition
+
+
+def condition_requires_non_null(condition: str, symbol: str) -> bool:
+    """Public wrapper used by generic witness admissibility checks."""
+    return _requires_non_null(condition, symbol)
 
 
 _NUM_ZERO_RE = re.compile(r"^0(?:[uUlL]+)?$")

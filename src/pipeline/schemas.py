@@ -36,22 +36,6 @@ class ConstraintAnalysis(TypedDict):
     elapsed_sec: float
 
 
-class PathSelection(TypedDict):
-    verdict: str | None
-    elapsed_sec: float
-    num_selections: int
-    selections: list[dict[str, Any]] | None
-    blocked_paths: list[str]
-    max_path_attempts: int
-    configured_max_path_attempts: int
-    full_space_explore: bool
-    generalized_fp: bool
-    structural_generalized_fp: bool
-    leak_consensus_fp: bool
-    leak_layer: dict[str, Any]
-    fp_exploration: dict[str, Any]
-
-
 class ResultDocument(TypedDict, total=False):
     """One report result.
 
@@ -73,18 +57,14 @@ class ResultDocument(TypedDict, total=False):
     total_elapsed_sec: float
     project: str
     constraint_analysis: ConstraintAnalysis
-    path_selection: PathSelection
+    stage5: dict[str, Any]
     path_space: dict[str, Any]
-    slice_relevance: dict[str, Any]
-    context_insensitive: dict[str, Any]
-    verification_status: str
-    verification_flipped_to_fp: bool
     poc_verification: dict[str, Any]
     code_model: dict[str, Any]
-    report_self_contradiction: dict[str, Any]
-    entry_state_fabrication: dict[str, Any]
     global_constraint_solve: dict[str, Any]
     semantic_constraints: dict[str, Any] | None
+    callee_information: dict[str, Any] | None
+    external_contract_cache: dict[str, Any] | None
     lite_graph: dict[str, Any] | None
     trace_execution: dict[str, Any] | None
     critical_branches: dict[str, Any] | None

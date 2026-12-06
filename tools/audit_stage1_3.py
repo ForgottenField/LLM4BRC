@@ -19,7 +19,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 from pipeline.compile_commands import compile_commands_for_root
 from pipeline.io import write_json_atomic
 from pipeline.lite_graph import build_lite_graph
-from pipeline.runner import (
+from pipeline.stage_drivers import (
     _stage1_assemble,
     _stage1_parse,
     _stage1_resolve_entry,
@@ -203,6 +203,8 @@ def _analyze_report(
             stage1.loaded,
             lite_graph,
             project_state.function_catalog,
+            compile_commands=compile_commands,
+            max_call_depth=args.max_call_depth,
         )
         trace = stage2.trace
         span.set_output(
@@ -264,7 +266,10 @@ def _analyze_report(
         inputs={
             "trace_regions": len(trace.regions),
             "trace_anchors": len(trace.anchors),
-            "max_call_depth": args.max_call_depth,
+            "expanded_regions": (
+                len(stage2.expansion.expanded_regions)
+                if stage2.expansion is not None else 0
+            ),
         },
     ) as span:
         stage3 = _stage3_slice(
@@ -276,11 +281,10 @@ def _analyze_report(
             trace_execution=trace,
             function_catalog=project_state.function_catalog,
             lite_graph=lite_graph,
-            compile_commands=compile_commands,
-            max_call_depth=args.max_call_depth,
             profiler=profiler,
             report_key=report_key,
             project_name=project,
+            trace_expansion=stage2.expansion,
         )
         analysis = stage3.critical_analysis
         span.set_output(
@@ -295,6 +299,17 @@ def _analyze_report(
             ),
             dependency_functions=(
                 len(analysis.dependency_functions) if analysis else 0
+            ),
+            connectivity_call_candidates=(
+                len(analysis.call_candidates) if analysis else 0
+            ),
+            pruned_branches=(
+                len(analysis.pruned_branches) if analysis else 0
+            ),
+            path_space_patterns=(
+                analysis.path_space.materialized_pattern_count
+                if analysis is not None
+                and analysis.path_space is not None else 0
             ),
             slice_nodes=len(stage3.slice_result.nodes),
         )
@@ -331,9 +346,21 @@ def _analyze_report(
         "critical_branch_count": analysis.critical_branch_count,
         "dependency_function_count": len(analysis.dependency_functions),
         "dependency_node_count": len(analysis.dependency_nodes),
+        "candidate_sources": dict(analysis.candidate_sources or {}),
+        "connectivity_call_candidate_count": len(
+            analysis.call_candidates
+        ),
+        "pruned_branch_count": len(analysis.pruned_branches),
+        "pruned_branches": [
+            branch.to_dict() for branch in analysis.pruned_branches
+        ],
         "truncated": analysis.truncated,
         "stage3_diagnostics": list(analysis.diagnostics),
     })
+    if analysis.path_space is not None:
+        result["stage3_path_space"] = analysis.path_space.to_dict(
+            include_patterns=False,
+        )
     if expansion is not None:
         kinds = Counter(call.kind for call in expansion.call_sites)
         statuses = Counter(call.status for call in expansion.call_sites)

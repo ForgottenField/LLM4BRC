@@ -111,7 +111,7 @@ def main() -> int:
             provider=spec.name,
             model=provider_config.model or spec.default_model,
             base_url=provider_config.base_url,
-            llm_timeout=120.0,
+            llm_timeout=None,
         )
 
     started = datetime.now(timezone.utc)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -13,6 +13,7 @@ from graph.pdg.models import PDGNode, SDG
 from pipeline.critical_branches import BranchFact, CriticalBranchAnalysis
 from pipeline.boolean_formula import parse_condition_formula
 from pipeline.function_catalog import FunctionCatalog
+from pipeline.path_constraint_ir import PathConstraintIRSet
 from pipeline.trace_path import (
     BranchAnchor,
     ExecutedCodeRegion,
@@ -30,10 +31,21 @@ _ASSIGNMENT_RE = re.compile(
 _IDENTIFIER_RE = re.compile(
     r"(?<![A-Za-z0-9_])([A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*)"
 )
+_SSA_STATE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])("
+    r"\(\s*\*\s*[A-Za-z_]\w*\s*\)"
+    r"(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*"
+    r"|(?:\*\s*)?[A-Za-z_]\w*"
+    r"(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*"
+    r")"
+)
+_SSA_FUNCTION_SUFFIX_RE = re.compile(r"\s*\(")
+_STRING_LIT_RE = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'')
 _CONDITION_KEYWORDS = frozenset({
     "if", "else", "for", "while", "switch", "case", "return", "true",
     "false", "null", "nullptr", "static_cast", "reinterpret_cast",
     "const_cast", "dynamic_cast", "sizeof", "decltype", "alignof",
+    "__null",
 })
 _OPPOSITE_OPERATOR = {
     "==": "!=",
@@ -74,6 +86,10 @@ class PathConstraint:
     node_position: int = -1
     formula: dict[str, Any] | None = None
     invocation_id: str = ""
+    symbol_versions: tuple[tuple[str, str], ...] = ()
+    versioned_condition: str = ""
+    null_symbols: tuple[tuple[str, bool], ...] = ()
+    sequence_index: int = -1
 
     @property
     def subject(self) -> str:
@@ -118,6 +134,10 @@ class PathConstraint:
             "node_position": self.node_position,
             "formula": self.formula,
             "invocation_id": self.invocation_id or None,
+            "symbol_versions": dict(self.symbol_versions),
+            "versioned_condition": self.versioned_condition or None,
+            "null_symbols": dict(self.null_symbols),
+            "sequence_index": self.sequence_index,
         }
 
 
@@ -145,6 +165,14 @@ class StateTransition:
     block_position: int = -1
     node_position: int = -1
     report_event_number: int = 0
+    invocation_id: str = ""
+    subject_version: str = ""
+    pre_state: str = ""
+    post_state: str = ""
+    null_dereference: bool = False
+    null_pointer: str = ""
+    null_pointer_version: str = ""
+    sequence_index: int = -1
 
     def render(self) -> str:
         guard = ""
@@ -181,6 +209,14 @@ class StateTransition:
             "block_position": self.block_position,
             "node_position": self.node_position,
             "report_event_number": self.report_event_number or None,
+            "invocation_id": self.invocation_id or None,
+            "subject_version": self.subject_version or None,
+            "pre_state": self.pre_state or None,
+            "post_state": self.post_state or None,
+            "null_dereference": self.null_dereference,
+            "null_pointer": self.null_pointer or None,
+            "null_pointer_version": self.null_pointer_version or None,
+            "sequence_index": self.sequence_index,
         }
 
 
@@ -387,7 +423,15 @@ def build_constraint_representation(
             regions,
         ))
     if critical_analysis is not None:
+        pruned_ids = {
+            branch.branch_id
+            for branch in getattr(
+                critical_analysis, "pruned_branches", ()
+            )
+        }
         for branch in critical_analysis.path_branches:
+            if f"{branch.function_name}::{branch.node_id}" in pruned_ids:
+                continue
             if _constraint_exists(branch, constraints):
                 continue
             constraints.append(_constraint_from_branch(
@@ -396,25 +440,36 @@ def build_constraint_representation(
                 regions,
                 function_catalog,
             ))
-    representation.path_constraints = _deduplicate_constraints(constraints)
-    representation.conflicts = _find_conflicts(
-        representation.path_constraints,
-    )
-    representation.state_transitions = _extract_state_transitions(
+    constraints = _deduplicate_constraints(constraints)
+    transitions = _extract_state_transitions(
         trace,
         regions,
-        representation.path_constraints,
+        constraints,
         sdg,
         function_catalog,
     )
+    draft_sequence = _build_sequence(
+        constraints,
+        transitions,
+        regions,
+        trace,
+    )
+    constraints, transitions = _annotate_ssa_versions(
+        constraints,
+        transitions,
+        draft_sequence,
+    )
+    representation.path_constraints = constraints
+    representation.state_transitions = transitions
+    representation.conflicts = _find_conflicts(constraints)
     representation.relations = _build_relations(
-        representation.path_constraints,
-        representation.state_transitions,
+        constraints,
+        transitions,
         representation.conflicts,
     )
     representation.sequence = _build_sequence(
-        representation.path_constraints,
-        representation.state_transitions,
+        constraints,
+        transitions,
         regions,
         trace,
     )
@@ -463,6 +518,187 @@ def build_constraint_representation(
     return representation
 
 
+def build_path_constraint_ir(
+    trace: TraceExecution,
+    *,
+    critical_analysis: CriticalBranchAnalysis | None = None,
+    sdg: SDG | None = None,
+    function_catalog: FunctionCatalog | None = None,
+) -> PathConstraintIRSet:
+    """Build report-path branch constraints without execution-state records."""
+    regions = tuple(
+        critical_analysis.execution_regions
+        if critical_analysis is not None
+        and critical_analysis.execution_regions
+        else trace.regions
+    )
+    constraints: list[PathConstraint] = []
+    entry_preconditions = _backward_entry_preconditions(trace)
+    for anchor in trace.branch_anchors:
+        constraints.append(_constraint_from_anchor(
+            anchor,
+            len(constraints) + 1,
+            function_catalog,
+            sdg,
+            regions,
+        ))
+    if critical_analysis is not None:
+        pruned_ids = {
+            branch.branch_id
+            for branch in getattr(critical_analysis, "pruned_branches", ())
+        }
+        for branch in critical_analysis.path_branches:
+            if f"{branch.function_name}::{branch.node_id}" in pruned_ids:
+                continue
+            if _constraint_exists(branch, constraints):
+                continue
+            constraints.append(_constraint_from_branch(
+                branch,
+                len(constraints) + 1,
+                regions,
+                function_catalog,
+            ))
+    for precondition in entry_preconditions:
+        constraints.append(_constraint_from_entry_precondition(
+            precondition,
+            len(constraints) + 1,
+        ))
+    constraints = _deduplicate_constraints(constraints)
+    transitions = _extract_state_transitions(
+        trace,
+        regions,
+        constraints,
+        sdg,
+        function_catalog,
+    )
+    draft_sequence = _build_sequence(
+        constraints,
+        transitions,
+        regions,
+        trace,
+    )
+    constraints, transitions = _annotate_ssa_versions(
+        constraints,
+        transitions,
+        draft_sequence,
+    )
+    sequence = _build_sequence(
+        constraints,
+        transitions,
+        regions,
+        trace,
+    )
+    diagnostics: list[str] = []
+    if any(
+        item.status in {"undirected", "conservative_all_successors"}
+        for item in constraints
+    ):
+        diagnostics.append(
+            "path constraints contain conservative or undirected branches"
+        )
+    if entry_preconditions:
+        diagnostics.append(
+            f"{len(entry_preconditions)} backward caller guard(s) attached "
+            "as report-entry preconditions"
+        )
+    hard_constraints = tuple(dict.fromkeys(
+        expression
+        for item in constraints
+        if item.enforceable
+        for expression in (_legacy_expression(item),)
+        if expression
+    ))
+    return PathConstraintIRSet(
+        path_constraints=tuple(constraints),
+        conflicts=tuple(_find_conflicts(constraints)),
+        diagnostics=tuple(diagnostics),
+        entry_preconditions=entry_preconditions,
+        derived_hard_constraints=hard_constraints,
+        state_transitions=tuple(transitions),
+        sequence=tuple(sequence),
+        ssa_diagnostics=(
+            "symbol versions are attached from the ordered execution sequence",
+        ),
+    )
+
+
+def _backward_entry_preconditions(
+    trace: TraceExecution,
+) -> tuple[dict[str, Any], ...]:
+    connectivity = getattr(trace, "connectivity", None)
+    if not isinstance(connectivity, dict):
+        return ()
+    backward = connectivity.get("backward_reachability")
+    if not isinstance(backward, dict):
+        return ()
+    return tuple(
+        dict(item)
+        for item in backward.get("entry_preconditions") or ()
+        if isinstance(item, dict) and item.get("condition")
+    )
+
+
+def _constraint_from_entry_precondition(
+    precondition: dict[str, Any],
+    index: int,
+) -> PathConstraint:
+    condition = str(precondition.get("condition") or "")
+    caller = str(precondition.get("caller_function") or "")
+    guard_line = int(precondition.get("line", 0) or 0)
+    call_line = int(precondition.get("call_line", 0) or 0)
+    confidence = str(precondition.get("confidence") or "medium")
+    return PathConstraint(
+        constraint_id=f"BR{index}",
+        source="backward_call_guard",
+        event_numbers=(),
+        function_name=caller,
+        function_id="",
+        file=str(precondition.get("file") or ""),
+        line=guard_line,
+        node_id=f"backward:{call_line}:{guard_line}",
+        control_block=None,
+        condition=condition,
+        operator="==",
+        value="true",
+        status="required_backward_guard",
+        enforceable=confidence in {"high", "medium"},
+        detail=str(precondition.get("reason") or ""),
+        caller_function=caller,
+        call_line=call_line,
+        formula=parse_condition_formula(condition),
+        invocation_id=(
+            f"backward:{caller}:{call_line}:{guard_line}"
+        ),
+    )
+
+
+def extract_execution_transitions(
+    trace: TraceExecution,
+    path_constraint_ir: PathConstraintIRSet,
+    *,
+    critical_analysis: CriticalBranchAnalysis | None = None,
+    sdg: SDG | None = None,
+    function_catalog: FunctionCatalog | None = None,
+) -> list[StateTransition]:
+    """Extract raw trace effects for semantic-fact normalization."""
+    existing = tuple(getattr(path_constraint_ir, "state_transitions", ()) or ())
+    if existing:
+        return list(existing)
+    regions = tuple(
+        critical_analysis.execution_regions
+        if critical_analysis is not None
+        and critical_analysis.execution_regions
+        else trace.regions
+    )
+    return _extract_state_transitions(
+        trace,
+        regions,
+        path_constraint_ir.path_constraints,
+        sdg,
+        function_catalog,
+    )
+
+
 def _constraint_from_anchor(
     anchor: BranchAnchor,
     index: int,
@@ -472,6 +708,10 @@ def _constraint_from_anchor(
 ) -> PathConstraint:
     node_id = _constraint_node_id(anchor, function_catalog, sdg)
     operator, value = _anchor_operator_value(anchor)
+    assumption = _anchor_assumption_condition(anchor)
+    condition = assumption or anchor.condition
+    if assumption:
+        operator, value = "==", "true"
     region_index, region, block_position, node_position = (
         _constraint_region_position(
             anchor.function_name,
@@ -499,7 +739,7 @@ def _constraint_from_anchor(
         line=anchor.line,
         node_id=node_id,
         control_block=anchor.control_block,
-        condition=anchor.condition,
+        condition=condition,
         operator=operator,
         value=value,
         status=(
@@ -520,13 +760,50 @@ def _constraint_from_anchor(
         call_line=region.call_line if region is not None else 0,
         block_position=block_position,
         node_position=node_position,
-        formula=parse_condition_formula(anchor.condition),
+        formula=parse_condition_formula(condition),
         invocation_id=_invocation_id(
             anchor.function_name,
             anchor.function_id,
             region,
         ),
     )
+
+
+def _anchor_assumption_condition(anchor: BranchAnchor) -> str:
+    """Normalize a textual assume event into a checkable nullability fact."""
+    if "assume" not in set(anchor.event_kinds):
+        return ""
+    description = anchor.description.lower()
+    quoted = re.search(r"'([^']+)'", anchor.description)
+    symbols = re.findall(
+        r"(?<![A-Za-z0-9_])([A-Za-z_]\w*)"
+        r"(?=\s*(?:==|!=|->|\.|\b|$))",
+        anchor.condition or "",
+    )
+    ignored = {
+        "assuming", "condition", "field", "pointer", "value", "is",
+        "equal", "to", "not", "null", "nullptr", "true", "false",
+    }
+    symbols = [
+        symbol for symbol in symbols
+        if symbol.lower() not in ignored
+    ]
+    target = quoted.group(1) if quoted is not None else (
+        symbols[0] if symbols else ""
+    )
+    if not target:
+        return ""
+    if " is true" in description or "equal to true" in description:
+        return target
+    if " is false" in description or "equal to false" in description:
+        return f"!{target}"
+    if "null" not in description:
+        return ""
+    if "non-null" in description or "non null" in description:
+        return target
+    if "not equal to null" in description:
+        return target
+    return f"!{target}"
 
 
 def _constraint_from_branch(
@@ -624,7 +901,7 @@ def _constraint_node_id(
         if function_catalog is not None and anchor.function_id else None
     )
     if target is not None:
-        sites = target.control_sites(anchor.line)
+        sites = target.nearest_control_sites(anchor.line)
         matching = [
             site for site in sites
             if (
@@ -767,7 +1044,16 @@ def _find_conflicts(
     constraints: Iterable[PathConstraint],
 ) -> list[ConstraintConflict]:
     grouped: dict[
-        tuple[str, str, int, str, str], list[PathConstraint],
+        tuple[
+            str,
+            str,
+            int,
+            str,
+            str,
+            str,
+            tuple[tuple[str, str], ...],
+        ],
+        list[PathConstraint],
     ] = {}
     for item in constraints:
         if not item.enforceable:
@@ -778,6 +1064,8 @@ def _find_conflicts(
             item.line,
             item.node_id,
             item.condition,
+            item.invocation_id,
+            item.symbol_versions,
         )
         grouped.setdefault(key, []).append(item)
     conflicts: list[ConstraintConflict] = []
@@ -900,6 +1188,11 @@ def _extract_state_transitions(
                         trace, region, node.source_line,
                     )
                 ),
+                invocation_id=_invocation_id(
+                    region.function_name,
+                    region.function_id,
+                    region,
+                ),
             )
             transitions[(region_index, transition.node_id)] = transition
     return list(transitions.values())
@@ -1011,6 +1304,373 @@ def _transition_id(
         ).encode("utf-8")
     ).hexdigest()[:12]
     return f"S{digest}"
+
+
+def _annotate_ssa_versions(
+    constraints: Iterable[PathConstraint],
+    transitions: Iterable[StateTransition],
+    sequence: Iterable[ConstraintSequenceStep],
+) -> tuple[list[PathConstraint], list[StateTransition]]:
+    """Attach symbolic state versions in deterministic execution order.
+
+    The version key is scoped to one invocation frame. A write to a parent
+    object invalidates versions of its fields. Calls create a fresh unknown
+    state generation, so two textually identical predicates separated by a
+    call cannot be treated as the same symbolic expression.
+    """
+    constraints = tuple(constraints)
+    transitions = tuple(transitions)
+    constraints_by_id = {
+        item.constraint_id: item for item in constraints
+    }
+    transitions_by_id = {
+        item.transition_id: item for item in transitions
+    }
+    current: dict[str, dict[str, str]] = {}
+    generations: dict[str, int] = {}
+    counters: dict[tuple[str, str], int] = {}
+    null_values: dict[str, dict[str, bool]] = {}
+    updated_constraints: dict[str, PathConstraint] = {}
+    updated_transitions: dict[str, StateTransition] = {}
+
+    for step in sequence:
+        transition = transitions_by_id.get(step.step_id)
+        if transition is not None:
+            frame = _ssa_frame(transition)
+            state = current.setdefault(frame, {})
+            generation = generations.setdefault(frame, 0)
+            if transition.kind == "call":
+                assigned_subject = _call_assignment_subject(transition)
+                assigned_pre_state = (
+                    _resolve_ssa_version(
+                        state,
+                        assigned_subject,
+                        generation,
+                    )
+                    if assigned_subject else ""
+                )
+                generation += 1
+                generations[frame] = generation
+                state.clear()
+                null_values.setdefault(frame, {}).clear()
+                assigned_post_state = ""
+                if assigned_subject:
+                    counter_key = (frame, assigned_subject)
+                    counters[counter_key] = (
+                        counters.get(counter_key, 0) + 1
+                    )
+                    assigned_post_state = (
+                        f"{assigned_subject}#"
+                        f"{counters[counter_key]}@g{generation}"
+                    )
+                    state[assigned_subject] = assigned_post_state
+                updated_transitions[transition.transition_id] = replace(
+                    transition,
+                    subject_version=assigned_subject or None,
+                    pre_state=assigned_pre_state or None,
+                    post_state=assigned_post_state or None,
+                    invocation_id=transition.invocation_id or "",
+                    sequence_index=step.sequence_index,
+                )
+                continue
+            if transition.kind not in {"write", "decl", "assignment"}:
+                updated_transitions[transition.transition_id] = replace(
+                    transition,
+                    sequence_index=step.sequence_index,
+                )
+                continue
+            subject = _canonical_state_subject(transition.subject)
+            if not subject:
+                updated_transitions[transition.transition_id] = replace(
+                    transition,
+                    sequence_index=step.sequence_index,
+                )
+                continue
+            pre_state = _resolve_ssa_version(
+                state,
+                subject,
+                generation,
+            )
+            counter_key = (frame, subject)
+            counters[counter_key] = counters.get(counter_key, 0) + 1
+            post_state = (
+                f"{subject}#{counters[counter_key]}@g{generation}"
+            )
+            root = _state_subject_root(subject)
+            root_version = _resolve_ssa_version(
+                state,
+                root,
+                generation,
+            )
+            frame_null_values = null_values.setdefault(frame, {})
+            null_dereference = (
+                "." in subject
+                and frame_null_values.get(root_version, False)
+            )
+            for existing in tuple(state):
+                if _state_subject_affects(subject, existing):
+                    del state[existing]
+            state[subject] = post_state
+            if "." not in subject:
+                frame_null_values.pop(post_state, None)
+                if _is_null_value(transition.value):
+                    frame_null_values[post_state] = True
+                elif _is_definitely_non_null(transition.value):
+                    frame_null_values[post_state] = False
+            updated_transitions[transition.transition_id] = replace(
+                transition,
+                subject_version=subject,
+                pre_state=pre_state,
+                post_state=post_state,
+                null_dereference=null_dereference,
+                null_pointer=root if null_dereference else "",
+                null_pointer_version=(
+                    root_version if null_dereference else ""
+                ),
+                sequence_index=step.sequence_index,
+            )
+            continue
+
+        constraint = constraints_by_id.get(step.step_id)
+        if constraint is None:
+            continue
+        frame = _ssa_frame(constraint)
+        state = current.setdefault(frame, {})
+        generation = generations.setdefault(frame, 0)
+        versions: list[tuple[str, str]] = []
+        if (
+            constraint.operator == "=="
+            and constraint.value in {"true", "false"}
+        ):
+            for raw_name in _condition_state_symbols(
+                constraint.condition
+            ):
+                canonical = _canonical_state_subject(raw_name)
+                if not canonical:
+                    continue
+                version = _resolve_ssa_version(
+                    state,
+                    canonical,
+                    generation,
+                )
+                versions.append((
+                    raw_name,
+                    version,
+                ))
+        null_symbols = _null_symbol_assertions(
+            constraint.condition,
+            constraint.value,
+        )
+        version_by_name = dict(versions)
+        null_values[frame] = null_values.setdefault(frame, {})
+        for name, is_null in null_symbols:
+            version = version_by_name.get(name)
+            if version:
+                null_values[frame][version] = is_null
+        updated_constraints[constraint.constraint_id] = replace(
+            constraint,
+            symbol_versions=tuple(dict.fromkeys(versions)),
+            versioned_condition=_versioned_condition(
+                constraint.condition,
+                versions,
+            ),
+            null_symbols=null_symbols,
+            sequence_index=step.sequence_index,
+        )
+
+    return (
+        [
+            updated_constraints.get(
+                item.constraint_id,
+                item,
+            )
+            for item in constraints
+        ],
+        [
+            updated_transitions.get(
+                item.transition_id,
+                item,
+            )
+            for item in transitions
+        ],
+    )
+
+
+def _call_assignment_subject(transition: StateTransition) -> str:
+    """Return the SSA subject when a call node directly assigns its result."""
+    if _ASSIGNMENT_RE.search(transition.expression or "") is None:
+        return ""
+    subject = _canonical_state_subject(transition.subject)
+    if (
+        not subject
+        or subject.startswith("call:")
+        or "(" in subject
+        or ")" in subject
+    ):
+        return ""
+    return subject
+
+
+def _ssa_frame(item: Any) -> str:
+    invocation = str(getattr(item, "invocation_id", "") or "")
+    region = int(getattr(item, "region_index", -1) or -1)
+    if invocation:
+        return invocation
+    return f"{getattr(item, 'function_name', '') or '<unknown>'}@r{region}"
+
+
+def _resolve_ssa_version(
+    state: dict[str, str],
+    subject: str,
+    generation: int,
+) -> str:
+    canonical = _canonical_state_subject(subject)
+    if canonical in state:
+        return state[canonical]
+    parts = canonical.split(".")
+    for end in range(len(parts) - 1, 0, -1):
+        ancestor = ".".join(parts[:end])
+        if ancestor in state:
+            return state[ancestor]
+    if canonical.startswith("*"):
+        inner_parts = canonical[1:].split(".")
+        for end in range(len(inner_parts), 0, -1):
+            ancestor = ".".join(inner_parts[:end])
+            if ancestor in state:
+                return state[ancestor]
+    return f"{canonical}#0@g{generation}"
+
+
+def _canonical_state_subject(subject: str) -> str:
+    text = _STRING_LIT_RE.sub("", subject or "").strip()
+    text = re.sub(r"\s*->\s*", ".", text)
+    text = re.sub(r"\s*\.\s*", ".", text)
+    text = re.sub(
+        r"\(\s*\*\s*([A-Za-z_]\w*)\s*\)",
+        r"*\1",
+        text,
+    )
+    text = re.sub(r"\s+", "", text)
+    if text.startswith("this."):
+        text = text[5:]
+    return text
+
+
+def _state_subject_root(subject: str) -> str:
+    canonical = _canonical_state_subject(subject)
+    return canonical.split(".", 1)[0]
+
+
+def _is_null_value(value: str) -> bool:
+    return bool(re.fullmatch(
+        r"\s*(?:null|nullptr|NULL|__null|0)\s*;?\s*",
+        value or "",
+        re.IGNORECASE,
+    ))
+
+
+def _is_definitely_non_null(value: str) -> bool:
+    text = (value or "").strip()
+    return bool(
+        re.match(r"^(?:new\b|&|[\"'])", text)
+    )
+
+
+def _null_symbol_assertions(
+    condition: str,
+    outcome: str,
+) -> tuple[tuple[str, bool], ...]:
+    text = re.sub(r"\s+", " ", condition or "").strip()
+    if not text:
+        return ()
+    symbol = (
+        r"(?:\(\s*\*\s*[A-Za-z_]\w*\s*\)"
+        r"|[A-Za-z_]\w*)"
+        r"(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*"
+    )
+    truth = str(outcome).lower() == "true"
+    if re.fullmatch(rf"!\s*{symbol}", text):
+        return ((_condition_symbol_name(text[1:]), truth),)
+    if re.fullmatch(symbol, text):
+        return ((_condition_symbol_name(text), not truth),)
+    null_match = re.fullmatch(
+        rf"({symbol})\s*(==|!=)\s*(?:null|nullptr|NULL|__null|0)",
+        text,
+        re.IGNORECASE,
+    )
+    if null_match:
+        name, operator = null_match.groups()
+        is_null = truth if operator == "==" else not truth
+        return ((_condition_symbol_name(name), is_null),)
+    null_match = re.fullmatch(
+        rf"(?:null|nullptr|NULL|__null|0)\s*(==|!=)\s*({symbol})",
+        text,
+        re.IGNORECASE,
+    )
+    if null_match:
+        operator, name = null_match.groups()
+        is_null = truth if operator == "==" else not truth
+        return ((_condition_symbol_name(name), is_null),)
+    return ()
+
+
+def _condition_symbol_name(value: str) -> str:
+    return value.strip().rstrip(";").strip()
+
+
+def _state_subject_affects(write_subject: str, read_subject: str) -> bool:
+    write = _canonical_state_subject(write_subject)
+    read = _canonical_state_subject(read_subject)
+    if not write or not read:
+        return False
+    if write == read or read.startswith(write + "."):
+        return True
+    if write.startswith("*") and read.startswith(write[1:]):
+        return True
+    if read.startswith("*") and (
+        read[1:] == write or read[1:].startswith(write + ".")
+    ):
+        return True
+    if "." not in write and write == read.rsplit(".", 1)[-1]:
+        return True
+    return False
+
+
+def _condition_state_symbols(condition: str) -> tuple[str, ...]:
+    text = _STRING_LIT_RE.sub("", condition or "")
+    symbols: list[str] = []
+    for match in _SSA_STATE_RE.finditer(text):
+        name = match.group(1).strip()
+        tail = text[match.end():]
+        if _SSA_FUNCTION_SUFFIX_RE.match(tail):
+            continue
+        if tail.lstrip().startswith("::"):
+            continue
+        cleaned = name.replace(" ", "")
+        if cleaned.lower() in _CONDITION_KEYWORDS:
+            continue
+        if cleaned.isupper() and len(cleaned) > 1:
+            continue
+        if cleaned not in symbols:
+            symbols.append(cleaned)
+    return tuple(symbols)
+
+
+def _versioned_condition(
+    condition: str,
+    versions: Iterable[tuple[str, str]],
+) -> str:
+    by_canonical = {
+        _canonical_state_subject(name): version
+        for name, version in versions
+    }
+
+    def replace_symbol(match: re.Match[str]) -> str:
+        name = match.group(1)
+        canonical = _canonical_state_subject(name)
+        return by_canonical.get(canonical, name)
+
+    return _SSA_STATE_RE.sub(replace_symbol, condition)
 
 
 def _build_sequence(
@@ -1149,10 +1809,22 @@ def _sequence_step(
     if isinstance(item, PathConstraint):
         step_id = item.constraint_id
         description = item.render()
+        if item.symbol_versions:
+            description += " [symbols: " + ", ".join(
+                f"{name}->{version}"
+                for name, version in item.symbol_versions
+            ) + "]"
         event_number = min(item.event_numbers) if item.event_numbers else 0
     else:
         step_id = item.transition_id
         description = item.render()
+        if item.pre_state or item.post_state:
+            description += (
+                f" [pre={item.pre_state or 'unknown'}, "
+                f"post={item.post_state or 'unknown'}]"
+            )
+        if item.null_dereference:
+            description += " [null-dereference-effect]"
         event_number = item.report_event_number
     return ConstraintSequenceStep(
         sequence_index=index,
@@ -1215,19 +1887,35 @@ def _build_relations(
     for constraint in constraints:
         if not constraint.enforceable:
             continue
-        variables = _condition_variables(constraint.condition)
+        versions = dict(constraint.symbol_versions)
+        variables = _condition_state_symbols(constraint.condition)
         for variable in variables:
-            prior = [
-                item for item in transition_rows
-                if (
-                    item.subject == variable
-                    and item.line <= constraint.line
-                    and item.file == constraint.file
-                )
-            ]
+            version = versions.get(variable)
+            if version:
+                prior = [
+                    item for item in transition_rows
+                    if item.post_state == version
+                ]
+            else:
+                prior = [
+                    item for item in transition_rows
+                    if (
+                        _state_subject_affects(item.subject, variable)
+                        and item.line <= constraint.line
+                        and item.file == constraint.file
+                        and _ssa_frame(item) == _ssa_frame(constraint)
+                    )
+                ]
             if not prior:
                 continue
-            definition = max(prior, key=lambda item: item.line)
+            definition = max(
+                prior,
+                key=lambda item: (
+                    item.block_position,
+                    item.node_position,
+                    item.line,
+                ),
+            )
             relation = ConstraintRelation(
                 source_id=constraint.constraint_id,
                 target_id=definition.transition_id,
@@ -1288,4 +1976,6 @@ __all__ = [
     "PathConstraint",
     "StateTransition",
     "build_constraint_representation",
+    "build_path_constraint_ir",
+    "extract_execution_transitions",
 ]

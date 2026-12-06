@@ -1,4 +1,4 @@
-"""Tests for Stage 1-7 timing and token monitoring."""
+"""Tests for Stage 1-5 timing and token monitoring."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ class _Provider:
                 "completion_tokens": 7,
             },
             response_time=0.01,
+            reasoning_chars=5,
             finish_reason="stop",
         )
 
@@ -45,6 +46,7 @@ def test_monitor_records_stage_time_and_llm_usage() -> None:
     assert payload["llm"]["total_tokens"] == 18
     assert payload["llm"]["by_stage"]["7"]["calls"] == 1
     assert payload["llm"]["calls"][0]["provider"] == "test"
+    assert payload["llm"]["calls"][0]["reasoning_chars"] == 5
 
 
 def test_monitor_records_failed_llm_call_without_tokens() -> None:

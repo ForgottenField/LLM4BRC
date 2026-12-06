@@ -22,16 +22,10 @@ The layers, and why the boundary is where it is:
     Turning a CLI invocation into a resolved project (stage 1's assembly half).
 ``stages``
     The canonical stage numbering and the deterministic drivers, stages 1-4.
-``selection``
-    Stage 9's selection mechanism and stage 10's verification, plus the
-    verdict prose.
-``exploration``
-    The attempt loop and the post-loop aggregation — the only code that can
-    decide a report-level FP without a per-attempt conclusion.
-``runner``
-    ``process_report`` — one work item, one verdict — and its ``_stageN_*``
-    adapters. Stage 4 may return a deterministic FP result directly. Stage 5
-    recovers semantic constraints for all later stages.
+``stage_drivers``
+    Internal adapters shared by the active Stage 1-5 runner.
+``stage1_5``
+    The report-level Stage 1-5 pipeline and final verdict contract.
 ``batch``
     Work-item collection and the batch driver.
 
@@ -44,13 +38,9 @@ working (see the script's own comment, and
 ``tests/test_analysis/test_pipeline_shim.py``, which holds that block to the
 consumers' own source).
 
-The pipeline used to live entirely in that script, ``process_report`` alone
-being 1123 lines; this package is that code, moved and split into the active
-stages described by ``docs/pipeline-stages.md``.
-Two properties of the move are load-bearing and are stated where the code is:
-the stage bodies are verbatim (see ``runner``'s module docstring on ``t0``), and
-the attempt loop aliases its inputs to the state carriers and writes them back
-once rather than reading attributes (see ``exploration``'s).
+The pipeline used to live entirely in one entry function. This package now
+keeps only the active Stage 1-5 implementation described by
+``docs/pipeline-stages.md``.
 """
 
 from __future__ import annotations
@@ -89,6 +79,20 @@ from pipeline.graph_expansion import (
     GraphExpansionSummary,
     OnDemandGraphExpander,
 )
+from pipeline.callee_information import (
+    CALLEE_INFORMATION_MODES,
+    CalleeInformation,
+    CalleeInformationAudit,
+    build_callee_information_audit,
+)
+from pipeline.final_stage import (
+    final_stage_bundle,
+    run_path_constraint_precheck,
+)
+from pipeline.stage2_graph_cache import (
+    Stage2GraphCache,
+    Stage2GraphCacheStats,
+)
 from pipeline.execution_constraints import (
     ConstraintConflict,
     ConstraintRelation,
@@ -96,8 +100,10 @@ from pipeline.execution_constraints import (
     PathConstraint,
     StateTransition,
     build_constraint_representation,
+    build_path_constraint_ir,
 )
-from pipeline.stage4_solver import Stage4ConstraintSolver, Stage4SolveResult
+from pipeline.path_constraint_ir import PathConstraintIRSet
+from pipeline.report_path_solver import ReportPathConstraintSolver, ReportPathSolveResult
 from pipeline.semantic_constraints import (
     FunctionScopeEntry,
     FunctionSemanticSummary,
@@ -128,19 +134,36 @@ from pipeline.path_coverage import (
     CriticalBranchObligation,
     PathCoverageAnalysis,
     PathPattern,
-    analyze_path_coverage,
+    analyze_critical_path_space,
+    build_branch_obligations,
+    refine_materialized_path_space,
+    refine_path_space_with_semantics,
 )
-from pipeline.stage7_path_selection import (
-    Stage7Analysis,
-    Stage7Path,
-    Stage7PathResult,
-    Stage7SelectionPlan,
-    analyze_stage7,
-    build_stage7_selection_plan,
+from pipeline.unified_constraints import (
+    ConstraintAtom,
+    UnifiedConstraintIR,
+    build_unified_constraint_ir,
 )
-from pipeline.stage1_7 import process_report_stage1_7
+from pipeline.semantic_fact_ir import (
+    MEMORY_STATES,
+    SemanticFactIR,
+    SemanticFactIRSet,
+    MemoryAccess,
+    build_semantic_fact_ir,
+    instantiate_semantic_facts_for_path,
+)
+from pipeline.stage5_path_selection import (
+    Stage5Analysis,
+    Stage5Path,
+    Stage5PathResult,
+    Stage5SelectionPlan,
+    analyze_stage5,
+    build_stage5_selection_plan,
+)
+from pipeline.stage1_5 import (
+    process_report_stage1_5,
+)
 from pipeline.monitoring import ExecutionMonitor
-from pipeline.runner import process_report
 from pipeline.stages import stage_label, stage_step
 from pipeline.project_paths import (
     check_pdg_artifact_version,
@@ -155,13 +178,20 @@ from pipeline.stages import (
     parse_report,
     segment_path,
 )
-from pipeline.selection import (
-    _NO_PATH_STEP_KEYWORD,
-    _no_path_verdict,
-)
 from pipeline.trace_path import (
     TraceExecution,
     build_trace_execution,
+)
+from pipeline.trace_expansion import TraceExpansion, expand_trace_execution
+from pipeline.trace_connectivity import (
+    AnchorCFGLink,
+    CandidateCallSite,
+    TraceCandidateAnalysis,
+    TraceConnectivity,
+    UncertainCallSite,
+    UnknownBranchCondition,
+    build_trace_connectivity,
+    extract_trace_candidates,
 )
 from pipeline.trace_render import render_trace_execution
 
@@ -172,7 +202,6 @@ __all__ = [
     "ResolutionCandidate",
     "TypeInfo",
     "code_model_report",
-    "process_report",
     "report_fields",
     "report_key",
     "report_out_path",
@@ -190,14 +219,22 @@ __all__ = [
     "ExpandedFunctionFact",
     "GraphExpansionSummary",
     "OnDemandGraphExpander",
+    "CALLEE_INFORMATION_MODES",
+    "CalleeInformation",
+    "CalleeInformationAudit",
+    "build_callee_information_audit",
+    "Stage2GraphCache",
+    "Stage2GraphCacheStats",
     "ConstraintConflict",
     "ConstraintRelation",
     "ConstraintRepresentation",
     "PathConstraint",
     "StateTransition",
     "build_constraint_representation",
-    "Stage4ConstraintSolver",
-    "Stage4SolveResult",
+    "build_path_constraint_ir",
+    "PathConstraintIRSet",
+    "ReportPathConstraintSolver",
+    "ReportPathSolveResult",
     "FunctionScopeEntry",
     "FunctionSemanticSummary",
     "SemanticConstraint",
@@ -220,14 +257,28 @@ __all__ = [
     "CriticalBranchObligation",
     "PathCoverageAnalysis",
     "PathPattern",
-    "analyze_path_coverage",
-    "Stage7Analysis",
-    "Stage7Path",
-    "Stage7PathResult",
-    "Stage7SelectionPlan",
-    "analyze_stage7",
-    "build_stage7_selection_plan",
-    "process_report_stage1_7",
+    "analyze_critical_path_space",
+    "build_branch_obligations",
+    "refine_path_space_with_semantics",
+    "refine_materialized_path_space",
+    "ConstraintAtom",
+    "UnifiedConstraintIR",
+    "build_unified_constraint_ir",
+    "SemanticFactIR",
+    "SemanticFactIRSet",
+    "MEMORY_STATES",
+    "MemoryAccess",
+    "build_semantic_fact_ir",
+    "instantiate_semantic_facts_for_path",
+    "final_stage_bundle",
+    "run_path_constraint_precheck",
+    "Stage5Analysis",
+    "Stage5Path",
+    "Stage5PathResult",
+    "Stage5SelectionPlan",
+    "analyze_stage5",
+    "build_stage5_selection_plan",
+    "process_report_stage1_5",
     "ExecutionMonitor",
     "CompileCommandsError",
     "CompileCommandsResult",
@@ -245,7 +296,15 @@ __all__ = [
     "segment_path",
     "TraceExecution",
     "build_trace_execution",
+    "TraceExpansion",
+    "expand_trace_execution",
+    "AnchorCFGLink",
+    "CandidateCallSite",
+    "TraceCandidateAnalysis",
+    "TraceConnectivity",
+    "UncertainCallSite",
+    "UnknownBranchCondition",
+    "build_trace_connectivity",
+    "extract_trace_candidates",
     "render_trace_execution",
-    "_NO_PATH_STEP_KEYWORD",
-    "_no_path_verdict",
 ]

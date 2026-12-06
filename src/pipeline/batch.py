@@ -104,15 +104,13 @@ def run_batch(args, reports) -> dict:
     """
     # Imported at the call boundary to keep the package facade acyclic:
     # ``pipeline.__init__`` re-exports both this module and the runner.
-    pipeline_version = getattr(args, "pipeline_version", "legacy-stage8-10")
-    if pipeline_version == "stage1-7":
-        from pipeline.stage1_7 import process_report_stage1_7
+    pipeline_version = getattr(args, "pipeline_version", "stage1-5")
+    if pipeline_version == "stage1-5":
+        from pipeline.stage1_5 import process_report_stage1_5
 
-        process = process_report_stage1_7
+        process = process_report_stage1_5
     else:
-        from pipeline.runner import process_report
-
-        process = process_report
+        raise ValueError(f"Unsupported pipeline version: {pipeline_version}")
 
     print(f"Processing {len(reports)} report(s)...\n")
 

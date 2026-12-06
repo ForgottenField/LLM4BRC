@@ -1,8 +1,10 @@
-"""On-demand call-graph and dependency-graph expansion for Stage 3."""
+"""On-demand call-graph and dependency-graph expansion for Stage 2 traces."""
 
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
 from collections import deque
 from dataclasses import dataclass
@@ -11,10 +13,14 @@ from typing import Any, Iterable
 
 from graph.callgraph.builder import build_callgraph_from_sdg
 from graph.pdg.models import PDGNode, SDG
-from pipeline.call_resolution import CallResolver, TypeInfo
+from pipeline.call_resolution import (
+    CallResolver,
+    TypeInfo,
+    is_obviously_external_call,
+)
 from pipeline.function_catalog import FunctionCatalog, FunctionTarget
 from pipeline.lite_graph import _build_lite_sdg
-from pipeline.stage3_graph_cache import Stage3GraphCache
+from pipeline.stage2_graph_cache import Stage2GraphCache
 from pipeline.trace_path import ExecutedCodeRegion
 from tree_sitter_backend import (
     CodeIndex,
@@ -22,29 +28,13 @@ from tree_sitter_backend import (
     FunctionInfo,
     build_index_isolated,
     default_compile_commands,
+    discover_project_source_files,
     get_graph_cache,
 )
 
-_SOURCE_SUFFIXES = frozenset({
-    ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl",
-})
-_SKIP_DIRECTORY_NAMES = frozenset({
-    ".git", ".hg", ".svn", "cache", "build", "out", "output",
-    "node_modules", "__pycache__",
-})
 _VENDORED_PARTS = frozenset({
     "deps", "third_party", "third-party", "thirdparty", "vendor",
     "vendored", "external",
-})
-_EXTERNAL_PREFIXES = (
-    "std::", "__builtin_", "__", "operator new", "operator delete",
-)
-_EXTERNAL_NAMES = frozenset({
-    "abort", "calloc", "close", "exit", "fclose", "fopen", "fprintf",
-    "free", "fwrite", "getenv", "malloc", "memcmp", "memcpy", "memmove",
-    "memset", "open", "printf", "realloc", "snprintf", "sprintf",
-    "strcasecmp", "strcmp", "strcpy", "strdup", "strlen", "strncmp",
-    "strncpy", "strtol", "vfprintf", "vsnprintf",
 })
 _SOURCE_FILE_CACHE: dict[tuple[Path, int], tuple[Path, ...]] = {}
 _SOURCE_SYMBOL_CACHE: dict[
@@ -66,6 +56,7 @@ class _ResolvedCall:
     targets: tuple[_ResolvedTarget, ...]
     strategy: str
     confidence: str
+    candidates: tuple[str, ...] = ()
     diagnostics: tuple[str, ...] = ()
 
 
@@ -137,7 +128,7 @@ class CallSiteFact:
 
 @dataclass(frozen=True)
 class ExpandedFunctionFact:
-    """One function whose CFG/PDG was added during Stage 3."""
+    """One function whose CFG/PDG was added during Stage 2."""
 
     function_name: str
     file: str
@@ -170,7 +161,7 @@ class ExpandedFunctionFact:
 
 @dataclass(frozen=True)
 class GraphExpansionSummary:
-    """Public Stage 3 graph-expansion report."""
+    """Public Stage 2 graph-expansion report."""
 
     max_call_depth: int
     call_sites: tuple[CallSiteFact, ...] = ()
@@ -181,6 +172,7 @@ class GraphExpansionSummary:
     cache_key: str = ""
     cached_function_count: int = 0
     cache_stats: dict[str, int] | None = None
+    project_syntax_index: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         counts: dict[str, int] = {}
@@ -202,6 +194,10 @@ class GraphExpansionSummary:
                 "cached_function_count": self.cached_function_count,
                 "stats": dict(self.cache_stats or {}),
             },
+            "project_syntax_index": (
+                dict(self.project_syntax_index)
+                if self.project_syntax_index is not None else None
+            ),
         }
 
 
@@ -218,7 +214,7 @@ class _DiskCodeModel:
 
 
 class OnDemandGraphExpander:
-    """Resolve and expand local callees encountered by the Stage 3 closure."""
+    """Resolve and expand local callees encountered by a Stage 2 trace."""
 
     def __init__(
         self,
@@ -229,9 +225,11 @@ class OnDemandGraphExpander:
         source_root: str | Path,
         compile_commands: str | Path | None = None,
         max_call_depth: int = 3,
-        max_source_search_files: int = 512,
+        max_source_search_files: int | None = None,
         timeout: float = 30.0,
         executed: dict[str, set[str]] | None = None,
+        project_index: CodeIndex | None = None,
+        project_syntax_index: dict[str, Any] | None = None,
     ) -> None:
         self.sdg = sdg
         self.catalog = catalog
@@ -246,13 +244,24 @@ class OnDemandGraphExpander:
             configured if configured.is_file() else None
         )
         self.max_call_depth = max(0, max_call_depth)
-        self.max_source_search_files = max(0, max_source_search_files)
+        self.max_source_search_files = (
+            None
+            if max_source_search_files is None
+            else max(0, max_source_search_files)
+        )
         self.timeout = timeout
         self.executed = executed if executed is not None else {}
         self.call_resolver = (
-            CallResolver(code_index, sdg, self.source_root)
+            CallResolver(
+                code_index,
+                sdg,
+                self.source_root,
+                project_index=project_index,
+            )
             if code_index is not None else None
         )
+        self.project_index = project_index
+        self.project_syntax_index = project_syntax_index
         self.regions: list[ExecutedCodeRegion] = []
         self._depth_by_function: dict[str, int] = {}
         self._expanded_functions: dict[str, ExpandedFunctionFact] = {}
@@ -265,7 +274,7 @@ class OnDemandGraphExpander:
         self._resolution_cache: dict[
             tuple[str, str, int, tuple[str, ...]], _ResolvedCall,
         ] = {}
-        self.cache = Stage3GraphCache(
+        self.cache = Stage2GraphCache(
             self.source_root,
             self.compile_commands,
         )
@@ -282,6 +291,10 @@ class OnDemandGraphExpander:
         self._prefetched_call_facts: dict[
             tuple[str, str, int, tuple[str, ...]], CallSiteFact,
         ] = {}
+        self._candidate_pool_cache: dict[
+            bool, tuple[FunctionInfo, ...],
+        ] = {}
+        self._call_ref_index: dict[str, tuple] | None = None
         self._callsite_records: dict[
             tuple[str, str, int, tuple[str, ...]], CallSiteFact,
         ] = {}
@@ -338,6 +351,32 @@ class OnDemandGraphExpander:
         self._cache_key = self._source_snapshot
         loaded = self.cache.load_symbol_index(self._source_snapshot)
         if loaded is None:
+            function_shards = (
+                list(self.cache.functions_root.rglob("*.meta.json"))
+                if self.cache.functions_root.is_dir() else []
+            )
+            valid_function_shard = False
+            for meta_path in function_shards:
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    source_file = Path(str(meta.get("file", "")))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if (
+                    source_file.is_file()
+                    and meta.get("source_key")
+                    == self.cache.source_key(source_file)
+                ):
+                    valid_function_shard = True
+                    break
+            if self.project_index is not None and valid_function_shard:
+                self._source_files = sorted(
+                    (Path(path) for path in self.project_index.files),
+                    key=str,
+                )
+                self._cache_status = "sharded-hit"
+                self._symbol_index_persisted = True
+                return True
             self._cache_status = "sharded-miss"
             return False
         source_files, symbols = loaded
@@ -380,15 +419,58 @@ class OnDemandGraphExpander:
             cache_key=self._cache_key,
             cached_function_count=self.cache.stats.function_hits,
             cache_stats=self.cache.stats.to_dict(),
+            project_syntax_index=self.project_syntax_index,
         )
 
-    def expand_execution_trace(self, regions: Iterable[ExecutedCodeRegion]) -> None:
+    def expand_execution_trace(
+        self,
+        regions: Iterable[ExecutedCodeRegion],
+        *,
+        candidate_analysis=None,
+    ) -> None:
         """Classify every call in the trace and expand all local callees first."""
+        if candidate_analysis is not None:
+            pdg_updates: dict[
+                tuple[str, str], tuple[list[str], list[list[str]]],
+            ] = {}
+            for candidate in candidate_analysis.expandable_calls:
+                names, resolved = self._resolve_and_expand_call(
+                    candidate.caller,
+                    candidate.callee,
+                    file=candidate.file,
+                    line=candidate.line,
+                    actual_params=candidate.actual_params,
+                    condition_embedded=candidate.condition_embedded,
+                )
+                if not candidate.pdg_node_id:
+                    continue
+                key = (candidate.caller, candidate.pdg_node_id)
+                update = pdg_updates.setdefault(key, ([], []))
+                resolved_names = names or [candidate.callee]
+                update[0].extend(resolved_names)
+                update[1].extend(
+                    list(resolved) for _ in resolved_names
+                )
+            for (caller, node_id), (names, actuals) in pdg_updates.items():
+                pdg = self.sdg.get_pdg(caller)
+                node = pdg.nodes.get(node_id) if pdg else None
+                if node is None or not names:
+                    continue
+                node.callees = list(dict.fromkeys(names))
+                node.call_actual_params = actuals
+                node.callee = node.callees[0]
+                node.actual_params = list(actuals[0]) if actuals else []
+            return
         queue = deque(regions)
         processed_depth: dict[str, int] = {}
         queued_expanded = 0
         while queue:
             region = queue.popleft()
+            if region.trace_anchor_count == 0:
+                # A function reached only through expansion has no independent
+                # report evidence for calls inside it. Include its code as a
+                # boundary, but do not recursively invent a deeper trace.
+                continue
             target = self.catalog.target(region.function_id)
             if target is None or target.graph is None:
                 continue
@@ -404,8 +486,20 @@ class OnDemandGraphExpander:
                 continue
             processed_depth[pdg_name] = depth
             reached = set(region.reachable_blocks)
+            allowed_call_lines = set(region.trace_call_lines)
+            processed_calls: set[tuple[int, str]] = set()
             for graph_node in target.graph.nodes:
                 if graph_node.block_id not in reached:
+                    continue
+                if (
+                    region.trace_end_line > 0
+                    and graph_node.line > region.trace_end_line
+                ):
+                    continue
+                if (
+                    allowed_call_lines
+                    and graph_node.line not in allowed_call_lines
+                ):
                     continue
                 pdg_node = pdg.nodes.get(graph_node.node_id)
                 if pdg_node is None or not pdg_node.is_call:
@@ -413,50 +507,138 @@ class OnDemandGraphExpander:
                 resolved_callees: list[str] = []
                 resolved_actuals: list[list[str]] = []
                 for callee, actuals in _node_call_targets(pdg_node):
-                    actuals = list(actuals)
-                    if not actuals:
-                        actuals = _source_call_arguments(
-                            Path(target.local_file),
-                            pdg_node.source_line,
-                            callee,
-                        )
-                    targets = self.ensure_callee(
+                    names, resolved = self._resolve_and_expand_call(
                         pdg_name,
                         callee,
                         file=target.local_file,
                         line=pdg_node.source_line,
                         actual_params=actuals,
                     )
-                    names = [
-                        candidate.pdg_function_name
-                        for candidate in targets
-                        if (
-                            candidate.pdg_function_name
-                            and self.sdg.get_pdg(candidate.pdg_function_name)
-                        )
-                    ]
+                    processed_calls.add((pdg_node.source_line, callee))
                     if names:
                         for name in names:
                             resolved_callees.append(name)
-                            resolved_actuals.append(list(actuals))
+                            resolved_actuals.append(list(resolved))
                     else:
                         resolved_callees.append(callee)
-                        resolved_actuals.append(list(actuals))
+                        resolved_actuals.append(list(resolved))
                 pdg_node.callees = resolved_callees
                 pdg_node.call_actual_params = resolved_actuals
                 if resolved_callees:
                     pdg_node.callee = resolved_callees[0]
                     pdg_node.actual_params = list(resolved_actuals[0])
+            for call in self._region_call_refs(
+                pdg_name,
+                target,
+                region,
+                allowed_call_lines,
+            ):
+                key = (call.line, call.callee)
+                if key in processed_calls:
+                    continue
+                processed_calls.add(key)
+                actuals = _source_call_arguments(
+                    Path(target.local_file),
+                    call.line,
+                    call.callee,
+                )
+                self._resolve_and_expand_call(
+                    pdg_name,
+                    call.callee,
+                    file=target.local_file,
+                    line=call.line,
+                    actual_params=actuals,
+                )
             while queued_expanded < len(self.regions):
                 queue.append(self.regions[queued_expanded])
                 queued_expanded += 1
+
+    def _region_call_refs(
+        self,
+        pdg_name: str,
+        target: FunctionTarget,
+        region: ExecutedCodeRegion,
+        allowed_call_lines: set[int],
+    ):
+        reached_lines = set(region.reachable_lines)
+        source_file = _path_key(target.local_file)
+        if self._call_ref_index is None:
+            call_index: dict[str, list] = {}
+            for call in (
+                *(self.code_index.calls if self.code_index is not None else ()),
+                *(
+                    self.project_index.calls
+                    if self.project_index is not None else ()
+                ),
+            ):
+                call_index.setdefault(call.caller, []).append(call)
+            self._call_ref_index = {
+                key: tuple(value) for key, value in call_index.items()
+            }
+        calls = (
+            *self._call_ref_index.get(pdg_name, ()),
+            *self._call_ref_index.get(target.qualified_name, ()),
+        )
+        seen: set[tuple[int, str]] = set()
+        for call in calls:
+            call_file = _path_key(call.file)
+            if call_file != source_file:
+                continue
+            if call.line not in reached_lines:
+                continue
+            if region.trace_end_line > 0 and call.line > region.trace_end_line:
+                continue
+            if allowed_call_lines and call.line not in allowed_call_lines:
+                continue
+            key = (call.line, call.callee)
+            if key in seen:
+                continue
+            seen.add(key)
+            yield call
+
+    def _resolve_and_expand_call(
+        self,
+        caller: str,
+        callee: str,
+        *,
+        file: str,
+        line: int,
+        actual_params: Iterable[str],
+        condition_embedded: bool = False,
+    ) -> tuple[list[str], tuple[str, ...]]:
+        actuals = list(actual_params)
+        if not actuals or _actuals_need_source_recovery(actuals):
+            recovered = _source_call_arguments(
+                Path(file),
+                line,
+                callee,
+            )
+            if recovered:
+                actuals = recovered
+        targets = self.ensure_callee(
+            caller,
+            callee,
+            file=file,
+            line=line,
+            actual_params=actuals,
+            condition_embedded=condition_embedded,
+        )
+        names = [
+            candidate.pdg_function_name
+            for candidate in targets
+            if (
+                candidate.pdg_function_name
+                and self.sdg.get_pdg(candidate.pdg_function_name)
+            )
+        ]
+        return names, tuple(actuals)
 
     def finalize(self) -> None:
         """Persist only newly created function and call-edge shards."""
         if self._expanded_this_run or getattr(self.sdg, "callgraph", None) is None:
             self.sdg.callgraph = build_callgraph_from_sdg(
                 self.sdg,
-                source="stage3-on-demand",
+                source="stage2-on-demand",
                 closed_world=False,
             )
         if not self.cache.enabled:
@@ -542,6 +724,7 @@ class OnDemandGraphExpander:
         file: str,
         line: int,
         actual_params: Iterable[str] = (),
+        condition_embedded: bool = False,
     ) -> tuple[FunctionTarget, ...]:
         """Resolve one call and expand every repository-local target."""
         actuals = tuple(actual_params)
@@ -561,6 +744,7 @@ class OnDemandGraphExpander:
             if target.function is not None
         )
         if not resolution.targets:
+            candidate_names = resolution.candidates
             self._record_call(
                 (caller, callee, line, file, ""),
                 caller=caller,
@@ -573,6 +757,7 @@ class OnDemandGraphExpander:
                 actual_params=actuals,
                 resolution_strategy=resolution.strategy,
                 resolution_confidence=resolution.confidence,
+                resolved_candidates=candidate_names,
                 reason="unresolved symbol",
             )
             return ()
@@ -627,14 +812,10 @@ class OnDemandGraphExpander:
                 "resolution_confidence": resolution.confidence,
                 "reason": resolved.reason,
             }
-            if resolved.kind != "internal":
+            if resolved.kind == "external":
                 self._record_call(
                     key,
-                    status=(
-                        "vendored_skipped"
-                        if resolved.kind == "vendored"
-                        else "external_skipped"
-                    ),
+                    status="external_skipped",
                     **common,
                 )
                 if target is not None:
@@ -670,7 +851,12 @@ class OnDemandGraphExpander:
                 self._depth_by_function.get(pdg_name, child_depth),
                 child_depth,
             )
-            if not already_executed:
+            folded = (
+                condition_embedded
+                and not already_executed
+                and _is_simple_condition_callee(target)
+            )
+            if not already_executed and not folded:
                 region = self._build_region(
                     target,
                     caller=caller,
@@ -697,7 +883,11 @@ class OnDemandGraphExpander:
 
             self._record_call(
                 key,
-                status="existing" if already_executed else "expanded",
+                status=(
+                    "existing" if already_executed else
+                    "folded_contract" if folded else
+                    "expanded"
+                ),
                 **common,
             )
             resolved_targets.append(target)
@@ -792,6 +982,31 @@ class OnDemandGraphExpander:
             )
             receiver_type = resolution.receiver_type
             if resolution.candidates:
+                if (
+                    resolution.ambiguous
+                    and resolution.confidence == "low"
+                ):
+                    resolved = _ResolvedCall(
+                        targets=(),
+                        strategy=resolution.strategy,
+                        confidence=resolution.confidence,
+                        candidates=tuple(
+                            candidate.function.qualified_name
+                            for candidate in resolution.candidates
+                        ),
+                        diagnostics=(
+                            *resolution.diagnostics,
+                            (
+                                "ambiguous low-confidence candidates: "
+                                + ", ".join(
+                                    candidate.function.qualified_name
+                                    for candidate in resolution.candidates
+                                )
+                            ),
+                        ),
+                    )
+                    self._resolution_cache[cache_key] = resolved
+                    return resolved
                 resolved = self._materialize_resolution(
                     resolution,
                     callee,
@@ -901,6 +1116,7 @@ class OnDemandGraphExpander:
         receiver_type: TypeInfo | None = None,
     ) -> tuple[str, FunctionInfo | None, str, str]:
         receiver_type = receiver_type or TypeInfo()
+        member_call = _is_member_expression(callee)
         if not callee:
             return "external", None, "", "empty callee"
         pdg = self.sdg.get_pdg(callee)
@@ -908,6 +1124,7 @@ class OnDemandGraphExpander:
             function = self._find_function_info(
                 pdg.function_name,
                 definitions_only=True,
+                member_call=member_call,
                 receiver_type=receiver_type,
             )
             return (
@@ -918,6 +1135,8 @@ class OnDemandGraphExpander:
             )
         function = self._find_function_info(
             callee,
+            member_call=member_call,
+            include_project=False,
             receiver_type=receiver_type,
         )
         if function is not None and not function.is_declaration:
@@ -927,7 +1146,10 @@ class OnDemandGraphExpander:
                 function.file,
                 "existing source index",
             )
-        callgraph_function = self._find_callgraph_function(callee)
+        callgraph_function = self._find_callgraph_function(
+            callee,
+            member_call=member_call,
+        )
         if callgraph_function is not None:
             if callgraph_function.file:
                 if not self._load_cached_functions(
@@ -938,6 +1160,7 @@ class OnDemandGraphExpander:
             function = self._find_function_info(
                 callgraph_function.id,
                 definitions_only=True,
+                member_call=member_call,
                 receiver_type=receiver_type,
             )
             if function is not None:
@@ -949,12 +1172,34 @@ class OnDemandGraphExpander:
                 )
         if self._is_obviously_external(callee):
             return "external", None, "", "external symbol"
+        function = self._find_function_info(
+            callee,
+            definitions_only=True,
+            member_call=member_call,
+            include_project=True,
+            receiver_type=receiver_type,
+        )
+        if function is not None:
+            return (
+                self._classify_path(function.file),
+                function,
+                function.file,
+                "project syntax index",
+            )
+        if self.project_index is not None:
+            return (
+                "unknown",
+                None,
+                "",
+                "not found in complete project syntax index",
+            )
         for path in self._source_candidates(callee):
             if self._load_cached_functions(callee, path):
                 function = self._find_function_info_in_path(
                     callee,
                     path,
                     definitions_only=True,
+                    member_call=member_call,
                     receiver_type=receiver_type,
                 )
                 if function is not None:
@@ -971,6 +1216,7 @@ class OnDemandGraphExpander:
                 callee,
                 path,
                 definitions_only=True,
+                member_call=member_call,
                 receiver_type=receiver_type,
             )
             if function is not None:
@@ -983,6 +1229,7 @@ class OnDemandGraphExpander:
         function = self._find_function_info(
             callee,
             definitions_only=True,
+            member_call=member_call,
             receiver_type=receiver_type,
         )
         if (
@@ -1003,6 +1250,7 @@ class OnDemandGraphExpander:
             )
         function = self._find_function_info(
             callee,
+            member_call=member_call,
             receiver_type=receiver_type,
         )
         if (
@@ -1027,17 +1275,19 @@ class OnDemandGraphExpander:
         self,
         name: str,
         *,
+        function_id: str = "",
         definitions_only: bool = False,
         file: str = "",
+        include_project: bool = True,
+        member_call: bool = False,
         receiver_type: TypeInfo | None = None,
     ) -> FunctionInfo | None:
         if self.code_index is None:
             return None
         candidates = [
             function
-            for function in (
-                *self.code_index.functions.values(),
-                *self.code_index.raw_functions.values(),
+            for function in self._candidate_functions(
+                include_project=include_project,
             )
             if (
                 _names_match(function.qualified_name, name)
@@ -1046,8 +1296,12 @@ class OnDemandGraphExpander:
                 )
                 and (
                     not file
-                    or Path(function.file).resolve()
-                    == Path(file).expanduser().resolve()
+                    or _path_key(function.file)
+                    == _path_key(file)
+                )
+                and (
+                    not member_call
+                    or bool(_owner_class(function.qualified_name))
                 )
                 and (
                     receiver_type is None
@@ -1061,34 +1315,107 @@ class OnDemandGraphExpander:
         ]
         if not candidates:
             return None
-        configured = [
-            function for function in candidates
-            if function.view == "configured"
-        ]
-        return (configured or candidates)[0]
+        return min(
+            candidates,
+            key=lambda function: self._function_candidate_rank(
+                function,
+                name,
+                function_id,
+            ),
+        )
+
+    def _candidate_functions(
+        self,
+        *,
+        include_project: bool = True,
+    ) -> tuple[FunctionInfo, ...]:
+        cached = self._candidate_pool_cache.get(include_project)
+        if cached is not None:
+            return cached
+        if self.code_index is None:
+            return ()
+        local = (
+            *self.code_index.functions.values(),
+            *self.code_index.raw_functions.values(),
+        )
+        if not include_project or self.project_index is None:
+            result = tuple(local)
+            self._candidate_pool_cache[include_project] = result
+            return result
+        project = (
+            *self.project_index.functions.values(),
+            *self.project_index.raw_functions.values(),
+        )
+        seen: set[tuple[str, str, int, int, tuple[str, ...]]] = set()
+        result: list[FunctionInfo] = []
+        for function in (*local, *project):
+            key = (
+                function.qualified_name,
+                _path_key(function.file),
+                function.start_line,
+                function.end_line,
+                function.parameters,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(function)
+        value = tuple(result)
+        self._candidate_pool_cache[include_project] = value
+        return value
+
+    @staticmethod
+    def _function_candidate_rank(
+        function: FunctionInfo,
+        name: str,
+        function_id: str = "",
+    ) -> tuple[int, int, int, str, str]:
+        if function_id and function.function_id == function_id:
+            name_rank = 0
+        elif function.qualified_name == name:
+            name_rank = 1
+        elif function.name == name:
+            name_rank = 2
+        else:
+            name_rank = 3
+        view_rank = 0 if function.view == "configured" else 1
+        definition_rank = 1 if function.is_declaration else 0
+        return (
+            name_rank,
+            view_rank,
+            definition_rank,
+            function.qualified_name,
+            function.function_id,
+        )
 
     def _find_function_info_in_path(
         self,
         name: str,
         path: Path,
         *,
+        function_id: str = "",
         definitions_only: bool,
+        include_project: bool = True,
+        member_call: bool,
         receiver_type: TypeInfo,
     ) -> FunctionInfo | None:
         if self.code_index is None:
             return None
-        resolved = path.expanduser().resolve()
+        resolved = _path_key(path)
         candidates = [
             function
-            for function in (
-                *self.code_index.functions.values(),
-                *self.code_index.raw_functions.values(),
+            for function in self._candidate_functions(
+                include_project=include_project,
             )
             if (
                 _names_match(function.qualified_name, name)
-                and Path(function.file).resolve() == resolved
+                and _path_key(function.file) == resolved
                 and not (
                     definitions_only and function.is_declaration
+                )
+                and (
+                    not member_call
+                    or bool(_owner_class(function.qualified_name))
                 )
                 and (
                     self.call_resolver is None
@@ -1101,18 +1428,32 @@ class OnDemandGraphExpander:
         ]
         if not candidates:
             return None
-        configured = [
-            function for function in candidates
-            if function.view == "configured"
-        ]
-        return (configured or candidates)[0]
+        return min(
+            candidates,
+            key=lambda function: self._function_candidate_rank(
+                function,
+                name,
+                function_id,
+            ),
+        )
 
-    def _find_callgraph_function(self, callee: str):
+    def _find_callgraph_function(
+        self,
+        callee: str,
+        *,
+        member_call: bool = False,
+    ):
         graph = getattr(self.sdg, "callgraph", None)
         if graph is None:
             return None
         for name, function in graph.functions.items():
-            if _names_match(name, callee):
+            if (
+                _names_match(name, callee)
+                and (
+                    not member_call
+                    or bool(_owner_class(name))
+                )
+            ):
                 return function
         return None
 
@@ -1123,6 +1464,17 @@ class OnDemandGraphExpander:
     ) -> FunctionTarget | None:
         if target is not None and target.graph is not None:
             return target
+        indexed = self._function_by_id(function.function_id)
+        if (
+            indexed is not None
+            and self.code_index.graphs.get(indexed.function_id) is not None
+        ):
+            return self.catalog.register_function(
+                indexed,
+                self.code_index,
+                self.sdg,
+                code_model=self.code_model,
+            )
         if self._load_cached_functions(
             function.qualified_name,
             Path(function.file),
@@ -1131,6 +1483,7 @@ class OnDemandGraphExpander:
                 function.qualified_name,
                 definitions_only=not function.is_declaration,
                 file=function.file,
+                include_project=False,
             )
             if refreshed is not None:
                 return self.catalog.register_function(
@@ -1146,6 +1499,7 @@ class OnDemandGraphExpander:
             function.qualified_name,
             definitions_only=not function.is_declaration,
             file=function.file,
+            include_project=False,
         )
         if refreshed is None:
             return target
@@ -1154,6 +1508,22 @@ class OnDemandGraphExpander:
             self.code_index,
             self.sdg,
             code_model=self.code_model,
+        )
+
+    def _function_by_id(
+        self,
+        function_id: str,
+    ) -> FunctionInfo | None:
+        if self.code_index is None or not function_id:
+            return None
+        return (
+            self.code_index.functions.get(function_id)
+            or self.code_index.raw_functions.get(function_id)
+            or (
+                self.project_index.functions.get(function_id)
+                or self.project_index.raw_functions.get(function_id)
+                if self.project_index is not None else None
+            )
         )
 
     def _load_cached_functions(self, name: str, path: Path) -> bool:
@@ -1167,6 +1537,8 @@ class OnDemandGraphExpander:
         if partial is None:
             return False
         self.code_index.merge(partial)
+        self._candidate_pool_cache.clear()
+        self._call_ref_index = None
         partial_sdg = _build_lite_sdg(partial)
         for pdg_name, pdg in partial_sdg.pdgs.items():
             self._loaded_function_names.add(pdg_name)
@@ -1260,6 +1632,8 @@ class OnDemandGraphExpander:
                     f"parse failed for {resolved}: {raw_error}"
                 )
         self.code_index.merge(partial)
+        self._candidate_pool_cache.clear()
+        self._call_ref_index = None
         partial_sdg = _build_lite_sdg(partial)
         for name, pdg in partial_sdg.pdgs.items():
             existing = self.sdg.pdgs.get(name)
@@ -1281,7 +1655,7 @@ class OnDemandGraphExpander:
         cached = self._source_candidate_cache.get(callee)
         if cached is not None:
             return cached
-        if self.max_source_search_files <= 0:
+        if self.max_source_search_files == 0:
             return ()
         short = _short_callee_name(callee)
         if not short:
@@ -1290,7 +1664,9 @@ class OnDemandGraphExpander:
         candidates = tuple(sorted(
             symbol_index.get(short.lower(), set()),
             key=str,
-        )[:16])
+        ))
+        if self.max_source_search_files is not None:
+            candidates = candidates[:self.max_source_search_files]
         self._source_candidate_cache[callee] = candidates
         return candidates
 
@@ -1304,10 +1680,11 @@ class OnDemandGraphExpander:
             return cached_index
         index: dict[str, set[Path]] = {}
         identifier = re.compile(rb"\b([A-Za-z_]\w*)\s*\(")
-        for path in self._project_source_files()[:self.max_source_search_files]:
+        source_files = self._project_source_files()
+        if self.max_source_search_files is not None:
+            source_files = source_files[:self.max_source_search_files]
+        for path in source_files:
             try:
-                if path.stat().st_size > 4 * 1024 * 1024:
-                    continue
                 data = path.read_bytes()
             except OSError:
                 continue
@@ -1334,15 +1711,7 @@ class OnDemandGraphExpander:
         if cached is not None:
             self._source_files = list(cached)
             return self._source_files
-        files: list[Path] = []
-        for path in self.source_root.rglob("*"):
-            if not path.is_file() or path.suffix.lower() not in _SOURCE_SUFFIXES:
-                continue
-            relative = path.relative_to(self.source_root)
-            if any(part in _SKIP_DIRECTORY_NAMES for part in relative.parts):
-                continue
-            files.append(path.resolve())
-        files.sort(key=str)
+        files = list(discover_project_source_files(self.source_root))
         _SOURCE_FILE_CACHE[cache_key] = tuple(files)
         self._source_files = files
         return files
@@ -1360,9 +1729,7 @@ class OnDemandGraphExpander:
 
     @staticmethod
     def _is_obviously_external(callee: str) -> bool:
-        if any(callee.startswith(prefix) for prefix in _EXTERNAL_PREFIXES):
-            return True
-        return _short_callee_name(callee) in _EXTERNAL_NAMES
+        return is_obviously_external_call(callee)
 
     def _function_pdg_name(
         self,
@@ -1433,6 +1800,8 @@ class OnDemandGraphExpander:
             call_line=call_line,
             call_depth=depth,
             branch_interpretation="expanded_all_successors",
+            trace_anchor_count=0,
+            trace_end_line=graph.end_line,
         )
 
 
@@ -1498,6 +1867,7 @@ def _serialize_resolution(resolution: _ResolvedCall) -> dict[str, Any]:
         ],
         "strategy": resolution.strategy,
         "confidence": resolution.confidence,
+        "candidates": list(resolution.candidates),
         "diagnostics": list(resolution.diagnostics),
     }
 
@@ -1520,6 +1890,7 @@ def _deserialize_resolution(payload: dict[str, Any]) -> _ResolvedCall:
         targets=tuple(targets),
         strategy=str(payload.get("strategy") or "sharded-cache"),
         confidence=str(payload.get("confidence") or "medium"),
+        candidates=tuple(payload.get("candidates") or ()),
         diagnostics=tuple(payload.get("diagnostics") or ()),
     )
 
@@ -1536,6 +1907,22 @@ def region_node_ids(graph: FunctionGraph, block_ids: Iterable[int]) -> set[str]:
 def _short_callee_name(callee: str) -> str:
     value = callee.split("<", 1)[0].strip()
     return re.split(r"::|->|\.", value)[-1]
+
+
+def _path_key(value: str) -> str:
+    return os.path.normcase(os.path.normpath(str(value or "")))
+
+
+def _is_member_expression(callee: str) -> bool:
+    return re.search(
+        r"(?:->|\.)\s*[A-Za-z_]\w*(?:\s*\(|$)",
+        callee or "",
+    ) is not None
+
+
+def _owner_class(value: str) -> str:
+    parts = (value or "").split("::")
+    return parts[-2] if len(parts) >= 2 else ""
 
 
 def _node_call_targets(node: PDGNode) -> list[tuple[str, list[str]]]:
@@ -1588,6 +1975,49 @@ def _source_call_arguments(
             if depth == 0:
                 return _split_call_arguments(text[start + 1:index])
     return []
+
+
+def _is_simple_condition_callee(target: FunctionTarget) -> bool:
+    """Return whether a condition-embedded callee can fold to its contract."""
+    graph = target.graph
+    if graph is None:
+        return False
+    if any(
+        node.kind in {
+            "control",
+            "case",
+            "call",
+            "call_expr",
+            "assign",
+        }
+        for node in graph.nodes
+    ):
+        return False
+    if any(
+        re.search(r"\b[A-Za-z_]\w*\s*\(", node.text or "")
+        for node in graph.nodes
+    ):
+        return False
+    return not any(
+        edge.kind in {
+            "true",
+            "false",
+            "switch_case",
+            "switch_default",
+            "switch_body",
+            "loop_back",
+            "loop_update",
+        }
+        for edge in graph.cfg_edges
+    )
+
+
+def _actuals_need_source_recovery(actuals: Iterable[str]) -> bool:
+    return any(
+        value.lstrip().startswith((")", "]", "}"))
+        or ")." in value
+        for value in actuals
+    )
 
 
 def _split_call_arguments(text: str) -> list[str]:

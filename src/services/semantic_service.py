@@ -28,7 +28,7 @@ class SemanticAnalysisService:
         model: str = "",
         temperature: float = 0.0,
         max_tokens: int = 4096,
-        timeout: float = 120.0,
+        timeout: float | None = None,
         obligations=None,
     ) -> dict:
         return SemanticLLMSolver(

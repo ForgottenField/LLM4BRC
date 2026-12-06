@@ -22,18 +22,129 @@ def render_trace_execution(
     include_cfg_fragments: bool = False,
     include_step_annotations: bool = True,
     max_anchor_message_chars: int = 300,
+    selected_branch_outcomes: tuple[dict[str, object], ...] | None = None,
 ) -> str:
     """Render selected CFG blocks as structured source plus exact fragments."""
-    sections = [
-        (
-            "// Global trace coverage: "
-            f"anchors={trace.anchor_coverage.get('function', 0)}/"
-            f"{trace.anchor_coverage.get('total', 0)}, "
-            f"CFG branches={trace.branch_coverage.get('selected', 0)}/"
-            f"{trace.branch_coverage.get('branches', 0)}, "
-            f"unknown branches={trace.unknown_branches}"
+    path_specific = selected_branch_outcomes is not None
+    coverage = (
+        "// Global trace coverage: "
+        f"anchors={trace.anchor_coverage.get('function', 0)}/"
+        f"{trace.anchor_coverage.get('total', 0)}, "
+        f"CFG branches={trace.branch_coverage.get('selected', 0)}/"
+        f"{trace.branch_coverage.get('branches', 0)}, "
+    )
+    coverage += (
+        "selected branch outcomes="
+        f"{len(selected_branch_outcomes or ())}; "
+        "global Stage 2 unknown-branch diagnostics omitted"
+        if path_specific else
+        f"unknown branches={trace.unknown_branches}"
+    )
+    sections = [coverage]
+    expansion = trace.graph_expansion or {}
+    if expansion:
+        cache = expansion.get("cache") or {}
+        sections.append(
+            "// Interprocedural expansion: "
+            f"expanded_functions={len(expansion.get('expanded_functions') or ())}, "
+            f"call_sites={len(expansion.get('call_sites') or ())}, "
+            f"cache_status={cache.get('status') or 'unknown'}"
         )
-    ]
+        call_sites = tuple(expansion.get("call_sites") or ())
+        if call_sites:
+            sections.append("\n".join([
+                "// Resolved call boundaries:",
+                *(
+                    "// - "
+                    f"{site.get('caller') or '<unknown>'}:"
+                    f"{site.get('line', 0)} -> "
+                    f"{site.get('callee') or '<unknown>'} "
+                    f"[{site.get('kind') or 'unknown'}/"
+                    f"{site.get('status') or 'unknown'}; "
+                    f"confidence={site.get('resolution_confidence') or 'low'}]"
+                    for site in call_sites
+                ),
+            ]))
+    connectivity = trace.connectivity or {}
+    unknown_branches = tuple(connectivity.get("unknown_branches") or ())
+    if path_specific:
+        if selected_branch_outcomes:
+            sections.append("\n".join([
+                "// Selected-path branch outcomes:",
+                *(
+                    "// - "
+                    f"{item.get('function_name') or '<unknown>'}:"
+                    f"{item.get('line', 0)} "
+                    f"{item.get('outcome') or '?'} "
+                    f"{item.get('condition') or '<condition unavailable>'}"
+                    + (
+                        f" [{item.get('branch_id')}]"
+                        if item.get("branch_id") else ""
+                    )
+                    for item in selected_branch_outcomes
+                ),
+            ]))
+    elif unknown_branches:
+        sections.append("\n".join([
+            "// Unresolved branch conditions:",
+            *(
+                "// - "
+                f"{item.get('function_name') or '<unknown>'}:"
+                f"{item.get('line', 0)} "
+                f"{item.get('condition') or '<condition unavailable>'} "
+                f"[scope={item.get('execution_scope') or 'unknown'}; "
+                f"{(
+                    'via=' + str(item.get('caller_function')) + ':' +
+                    str(item.get('call_line')) + '; '
+                ) if item.get('caller_function') else ''}"
+                f"{item.get('cfg_status') or 'unknown'}; "
+                f"{(item.get('reason') or '').strip()}]"
+                for item in unknown_branches
+            ),
+        ]))
+    uncertain_calls = tuple(connectivity.get("uncertain_calls") or ())
+    if uncertain_calls:
+        sections.append("\n".join([
+            "// Uncertain call boundaries:",
+            *(
+                "// - "
+                f"{item.get('caller') or '<unknown>'}:"
+                f"{item.get('line', 0)} -> {item.get('callee') or '?'} "
+                f"[{item.get('uncertainty') or 'unknown'}; "
+                f"execution={item.get('execution_certainty') or 'unknown'}; "
+                f"confidence={item.get('confidence') or 'low'}]"
+                for item in uncertain_calls
+            ),
+        ]))
+    backward = connectivity.get("backward_reachability") or {}
+    entry_preconditions = tuple(
+        backward.get("entry_preconditions") or ()
+    )
+    if entry_preconditions:
+        backward_lines = ["// Backward reachability entry guards:"]
+        for item in entry_preconditions:
+            backward_lines.append(
+                "// - "
+                f"{item.get('caller_function') or '<unknown>'}:"
+                f"{item.get('call_line', 0)} -> "
+                f"{item.get('root_function') or '<unknown>'} requires "
+                f"({item.get('condition') or '<condition unavailable>'}) "
+                f"[guard_line={item.get('line', 0)}; "
+                f"confidence={item.get('confidence') or 'low'}]"
+            )
+            for source in item.get("supporting_sources") or ():
+                backward_lines.append(
+                    "// Guard predicate source: "
+                    f"{source.get('function') or '<unknown>'} "
+                    f"[{source.get('file') or '?'}:"
+                    f"{source.get('start_line', 0)}-"
+                    f"{source.get('end_line', 0)}]"
+                )
+                backward_lines.extend(
+                    "// " + line
+                    for line in str(source.get("source") or "").splitlines()
+                )
+        sections.append("\n".join(backward_lines))
     if not trace.regions:
         unresolved = _unresolved_branch_lines(trace.branch_anchors)
         if unresolved:
@@ -57,6 +168,7 @@ def render_trace_execution(
             include_cfg_fragments=include_cfg_fragments,
             include_step_annotations=include_step_annotations,
             max_anchor_message_chars=max_anchor_message_chars,
+            include_unknown_branch_count=not path_specific,
         ))
     return "\n\n".join(section for section in sections if section)
 
@@ -93,6 +205,7 @@ def _render_region(
     include_cfg_fragments: bool,
     include_step_annotations: bool,
     max_anchor_message_chars: int,
+    include_unknown_branch_count: bool = True,
 ) -> str:
     lines = list(target.source_lines) if target is not None else []
     source_by_line = (
@@ -165,15 +278,29 @@ def _render_region(
             include_line_numbers,
         ))
 
+    origin = (
+        f"; called from {region.caller_function}:{region.call_line}, "
+        f"depth={region.call_depth}"
+        if region.discovered_by_call else ""
+    )
     heading = (
         f"// ===== {region.function_name} "
-        f"[{region.file}:{region.start_line}-{region.end_line}] ====="
+        f"[{region.file}:{region.start_line}-{region.end_line}]"
+        f"{origin} ====="
     )
-    metadata = (
-        f"// CFG blocks: {list(region.block_order)}; "
-        f"reachable={len(region.reachable_blocks)}; "
-        f"unknown_branches={region.unknown_branches}"
-    )
+    metadata_parts = [
+        f"CFG blocks: {list(region.block_order)}",
+        f"reachable={len(region.reachable_blocks)}",
+    ]
+    if include_unknown_branch_count:
+        metadata_parts.append(
+            f"unknown_branches={region.unknown_branches}"
+        )
+    metadata_parts.extend([
+        f"interpretation={region.branch_interpretation}",
+        f"trace_end_line={region.trace_end_line or 'end'}",
+    ])
+    metadata = "// " + "; ".join(metadata_parts)
     sections = [heading, metadata, *rendered_lines]
     if include_cfg_fragments:
         fragments = _cfg_fragment_lines(region, target)

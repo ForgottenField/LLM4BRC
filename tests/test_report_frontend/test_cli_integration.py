@@ -30,7 +30,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import run_pipeline as rps  # noqa: E402
-from pipeline import runner as pipeline_runner
+from pipeline import stage_drivers
 
 from report_frontend import ReportRef  # noqa: E402
 from graph.pdg.models import FunctionPDG, PDGNode, SDG  # noqa: E402
@@ -145,8 +145,8 @@ class TestReportCollection:
 class TestTheSelectorReachesStageOne:
     """Collecting the right work item is not enough — stage 1 must receive it.
 
-    ``process_report`` rebinds its argument to ``report_ref.path`` for the
-    banner, and then handed *that* to ``parse_report``.  The selection was
+    Stage 1 must receive the full ``ReportRef`` rather than only its path.
+    The selection was
     therefore lost on the last step of the way: the frontend got a
     selector-less ref for a multi-finding document and correctly refused it
     ("holds 62 findings; select one"), so `--report '<doc>::<finding>'` and
@@ -160,26 +160,22 @@ class TestTheSelectorReachesStageOne:
         ref = ReportRef(
             tmp_path / "results.sarif", "cpp/leap-year@AlignedTable.h:66"
         )
-        # The seam lives in the pipeline runner now, not in the script: the two
-        # names are looked up in `runner`'s own globals, so patching `rps` would
-        # bind a second, unread name.  The *assertion* below is what this test
-        # has always been about and is unchanged.
-        monkeypatch.setattr(
-            pipeline_runner, "_resolve_paths",
-            lambda args, rp: (ref, None, tmp_path / "pdg.json", tmp_path),
-        )
         seen: dict = {}
 
         class _Stop(Exception):
-            """Ends `process_report` at stage 1 — nothing below is under test."""
+            """Ends Stage 1 — nothing below is under test."""
 
         def _fake_parse(report, source_root, report_format=None):
             seen["report"] = report
             raise _Stop
 
-        monkeypatch.setattr(pipeline_runner, "parse_report", _fake_parse)
+        monkeypatch.setattr(stage_drivers, "parse_report", _fake_parse)
         with pytest.raises(_Stop):
-            rps.process_report(_args(report=str(ref)), ref)
+            stage_drivers._stage1_parse(
+                _args(report=str(ref)),
+                ref,
+                tmp_path,
+            )
 
         got = seen["report"]
         assert isinstance(got, ReportRef), (
@@ -213,6 +209,26 @@ class TestSourceRootInference:
             _args(projects_dir=str(projects)), ReportRef(sarif)
         )
         assert found == (projects / "faiss").resolve()
+
+    def test_project_subdirectory_scan_maps_to_projects_dir(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        projects = tmp_path / "projects"
+        project = projects / "protobuf"
+        project.mkdir(parents=True)
+        (project / "CMakeLists.txt").write_text("project(protobuf)\n")
+        report_dir = tmp_path / "confirmed_reports" / "protobuf"
+        report_dir.mkdir(parents=True)
+        report = report_dir / "report-text_format.cc-check-1-1.html"
+        report.write_text("<html></html>")
+
+        found, _ = rps._infer_source_root(
+            _args(projects_dir=str(projects)),
+            ReportRef(report),
+        )
+
+        assert found == project.resolve()
 
     def test_nothing_matching_returns_none_and_says_what_it_tried(
         self, tmp_path: Path
@@ -431,6 +447,17 @@ class TestListingFlags:
         assert exc.value.code == 0
         out = capsys.readouterr().out
         assert "csa-html" in out and "sarif" in out
+
+    def test_graph_cache_cannot_be_disabled(self, capsys, monkeypatch) -> None:
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["run_pipeline.py", "--no-graph-cache"],
+        )
+        with pytest.raises(SystemExit) as exc:
+            rps.main()
+        assert exc.value.code == 2
+        assert "unrecognized arguments" in capsys.readouterr().err
 
     def test_list_findings(self, capsys, monkeypatch, sarif_path: Path) -> None:
         monkeypatch.setattr(sys, "argv", [

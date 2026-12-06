@@ -6,13 +6,24 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from csa_analysis import BugPath, EventKind, PathEvent
-from pipeline.call_resolution import CallResolver
-from pipeline.critical_branches import analyze_critical_branches
+from pipeline.call_resolution import CallResolver, TypeInfo
+from pipeline.critical_branches import (
+    BranchFact,
+    DependencyNode,
+    FaultVariable,
+    _prune_post_sink_branches,
+    _stage3_dependency_variables,
+    analyze_critical_branches,
+)
+from pipeline.function_catalog import FunctionCatalog
 from pipeline.function_catalog import build_function_catalog
 from pipeline.lite_graph import _build_lite_sdg
-from pipeline.trace_path import build_trace_execution
+from pipeline.trace_expansion import expand_trace_execution
+from pipeline.trace_path import TraceAnchor, TraceExecution, build_trace_execution
+from pipeline.trace_render import render_trace_execution
 from report.models import ParsedReport, ReportMetadata
 from tree_sitter_backend import TreeSitterBackend
+from tree_sitter_backend.project_index import build_project_syntax_index
 
 
 class _CodeModel:
@@ -28,6 +39,46 @@ class _CodeModel:
         if self._lines is None:
             self._lines = self.source.read_text().splitlines()
         return self._lines
+
+
+def test_stage3_loop_dependency_variables_come_from_closure() -> None:
+    variables = _stage3_dependency_variables(
+        (
+            FaultVariable(
+                name="msg",
+                category="null_argument",
+                confidence="high",
+                evidence="null assignment",
+                function_name="recv",
+                line=20,
+            ),
+        ),
+        (
+            DependencyNode(
+                function_name="recv",
+                source_file="event.c",
+                node_id="d1",
+                line=21,
+                kind="definition",
+                variable="ctx.imsg",
+                reason="data_dep",
+            ),
+            DependencyNode(
+                function_name="frame",
+                source_file="frame.c",
+                node_id="d2",
+                line=30,
+                kind="definition",
+                variable="ctx.ibufmark",
+                reason="data_dep",
+            ),
+        ),
+    )
+
+    assert variables == {
+        "recv": {"msg", "ctx.imsg"},
+        "frame": {"ctx.ibufmark"},
+    }
 
 
 def _build_trace_context(
@@ -110,7 +161,7 @@ def test_path_branch_count_exceeds_critical_branch_count(
         PathEvent(
             event_kind=EventKind.CONTROL,
             file_path=str(source),
-            line_number=3,
+            line_number=4,
             description="Taking true branch",
             branch_condition=True,
         ),
@@ -141,6 +192,147 @@ def test_path_branch_count_exceeds_critical_branch_count(
     assert analysis.critical_branch_count == 1
     assert analysis.critical_branches[0].condition == "value > 0"
     assert analysis.dependency_only_branch_count == 0
+    assert analysis.path_space is not None
+    obligation = next(
+        branch for branch in analysis.path_space.critical_branches
+        if branch.condition == "value > 0"
+    )
+    assert obligation.true_in_bdef
+    assert not obligation.false_in_bdef
+    assert obligation.fixed_outcome == "T"
+    assert obligation.cover_groups == ()
+    assert obligation.coverage_status == "fixed"
+    assert analysis.path_space.coverage_obligation_count == 0
+    assert analysis.path_space.candidate_pattern_count == 1
+
+
+def test_stage3_consumes_call_candidate_guards(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "call_guard.cpp"
+    source.write_text(
+        "int helper(int value) { return value + 1; }\n"
+        "int target(int mode, int value) {\n"
+        "  int result = 0;\n"
+        "  if (mode > 0) {\n"
+        "    result = helper(value);\n"
+        "  }\n"
+        "  return result;\n"
+        "}\n",
+    )
+    events = [
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=5,
+            description="Calling 'helper'",
+            callee="helper",
+        ),
+        PathEvent(
+            event_kind=EventKind.REPORT,
+            file_path=str(source),
+            line_number=7,
+            description="Value stored to 'result' is never read",
+        ),
+    ]
+    parsed, trace, sdg, catalog, index = _build_trace_context(
+        source,
+        events,
+        7,
+        bug_type="Dead store",
+        bug_description="Value stored to 'result' is never read",
+    )
+
+    analysis = analyze_critical_branches(
+        parsed,
+        trace,
+        sdg,
+        catalog,
+        code_index=index,
+        source_root=source.parent,
+    )
+
+    candidate = next(
+        call for call in analysis.call_candidates
+        if call.callee == "helper"
+    )
+    assert candidate.status == "accepted"
+    assert candidate.execution_certainty == "reported"
+    assert candidate.guard_branch_ids
+    guard = next(
+        branch for branch in analysis.path_branches
+        if f"{branch.function_name}::{branch.node_id}"
+        in candidate.guard_branch_ids
+    )
+    assert guard.line == 4
+    assert guard.condition == "mode > 0"
+    assert guard.execution_certainty == "reported"
+    assert "connectivity.call_candidates.guards" in guard.source
+    assert analysis.candidate_sources["connectivity_call_guard_branches"] >= 1
+    assert (
+        analysis.candidate_sources["merged_path_branches"]
+        == analysis.path_branch_count
+    )
+
+
+def test_stage3_prunes_call_condition_after_report_sink() -> None:
+    branch = BranchFact(
+        function_id="caller",
+        function_name="TextFormat::Parser::MergeFromString",
+        file="src/text_format.cc",
+        line=1658,
+        end_line=1658,
+        node_id="branch-check-size",
+        block_id=0,
+        condition="CheckParseInputSize(input, error_collector_)",
+        direction=None,
+        status="unobserved",
+    )
+    trace = TraceExecution(
+        has_path=True,
+        anchors=(
+            TraceAnchor(
+                event_number=1,
+                event_kind="call",
+                file="src/text_format.cc",
+                line=1658,
+                description="Calling 'CheckParseInputSize'",
+                function_name="TextFormat::Parser::MergeFromString",
+            ),
+            TraceAnchor(
+                event_number=2,
+                event_kind="report",
+                file="src/text_format.cc",
+                line=1609,
+                description="Called C++ object pointer is null",
+                function_name="google::protobuf::CheckParseInputSize",
+            ),
+        ),
+        branch_anchors=(),
+        regions=(),
+        executed_code={},
+        executed_fragments={},
+        branch_decisions={},
+        connectivity={
+            "anchor_links": ({
+                "source_event": 1,
+                "target_event": 2,
+                "kind": "call_transition",
+                "source_function": "TextFormat::Parser::MergeFromString",
+                "target_function": "google::protobuf::CheckParseInputSize",
+            },),
+        },
+    )
+
+    pruned = _prune_post_sink_branches(
+        (branch,),
+        trace,
+        FunctionCatalog(),
+    )
+
+    assert len(pruned) == 1
+    assert pruned[0].reason == "branch_evaluated_after_report_sink"
+    assert "report events 2" in pruned[0].detail
 
 
 def test_critical_closure_crosses_call_parameters(
@@ -161,6 +353,13 @@ def test_critical_closure_crosses_call_parameters(
         "}\n",
     )
     events = [
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=6,
+            description="Calling 'helper'",
+            callee="helper",
+        ),
         PathEvent(
             event_kind=EventKind.CONTROL,
             file_path=str(source),
@@ -209,6 +408,13 @@ def test_null_dereference_uses_only_the_reported_pointer(
         "}\n",
     )
     events = [
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=6,
+            description="Calling 'helper'",
+            callee="helper",
+        ),
         PathEvent(
             event_kind=EventKind.CONTROL,
             file_path=str(source),
@@ -346,6 +552,13 @@ def test_uninitialized_argument_reads_multiline_call(
         "}\n",
     )
     events = [
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=5,
+            description="Calling 'helper'",
+            callee="helper",
+        ),
         PathEvent(
             event_kind=EventKind.REPORT,
             file_path=str(source),
@@ -755,6 +968,13 @@ def test_stage3_expands_local_callee_missing_execution_region(
     )
     events = [
         PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=6,
+            description="Calling 'helper'",
+            callee="helper",
+        ),
+        PathEvent(
             event_kind=EventKind.CONTROL,
             file_path=str(source),
             line_number=7,
@@ -796,10 +1016,159 @@ def test_stage3_expands_local_callee_missing_execution_region(
         call.callee == "helper" and call.status == "expanded"
         for call in expansion.call_sites
     )
+    helper_branch = next(
+        branch for branch in analysis.path_branches
+        if branch.function_name == "helper"
+    )
+    assert helper_branch.condition == "input > 0"
+    assert helper_branch.execution_scope == "callee"
+    assert helper_branch.execution_certainty in {"must", "reported"}
+    assert "connectivity.unknown_branches" in helper_branch.source
+    assert analysis.path_space is not None
+
+
+def test_stage2_expansion_adds_callee_to_complete_trace(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "stage2.cpp"
+    source.write_text(
+        "int helper(int input) {\n"
+        "  if (input > 0) return 1;\n"
+        "  return 0;\n"
+        "}\n"
+        "int target(int value) {\n"
+        "  int result = helper(value);\n"
+        "  if (result > 0) return result;\n"
+        "  return 0;\n"
+        "}\n",
+    )
+    events = [
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=6,
+            description="Calling 'helper'",
+            callee="helper",
+        ),
+        PathEvent(
+            event_kind=EventKind.CONTROL,
+            file_path=str(source),
+            line_number=7,
+            description="Taking true branch",
+            branch_condition=True,
+        ),
+        PathEvent(
+            event_kind=EventKind.REPORT,
+            file_path=str(source),
+            line_number=8,
+            description="Value stored to 'result' is never read",
+        ),
+    ]
+    parsed, trace, sdg, catalog, index = _build_trace_context(
+        source,
+        events,
+        8,
+        bug_type="Dead store",
+        bug_description="Value stored to 'result' is never read",
+    )
+
+    expansion = expand_trace_execution(
+        trace,
+        sdg=sdg,
+        function_catalog=catalog,
+        code_index=index,
+        source_root=source.parent,
+        max_call_depth=3,
+    )
+
+    assert expansion.graph_expansion is not None
+    assert [region.function_name for region in expansion.trace.regions] == [
+        "target",
+        "helper",
+    ]
+    expanded = expansion.trace.regions[-1]
+    assert expanded.discovered_by_call
+    assert expanded.caller_function == "target"
+    assert expanded.call_line == 6
+    assert expansion.trace.graph_expansion is not None
+    assert expansion.trace.to_dict()["graph_expansion"]["call_sites"]
+
+    rendered = render_trace_execution(
+        expansion.trace,
+        catalog,
+        include_cfg_fragments=True,
+    )
+    assert "Interprocedural expansion:" in rendered
+    assert "// - target:6 -> helper [internal/expanded;" in rendered
+    assert "called from target:6, depth=1" in rendered
+    assert "int helper(int input)" in rendered
+
+
+def test_stage3_consumes_stage2_expansion_without_rebuilding_graphs(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    source = tmp_path / "stage2_reuse.cpp"
+    source.write_text(
+        "int helper(int value) {\n"
+        "  return value + 1;\n"
+        "}\n"
+        "int target(int value) {\n"
+        "  int result = helper(value);\n"
+        "  return result;\n"
+        "}\n",
+    )
+    events = [
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=5,
+            description="Calling 'helper'",
+            callee="helper",
+        ),
+        PathEvent(
+            event_kind=EventKind.REPORT,
+            file_path=str(source),
+            line_number=6,
+            description="Value stored to 'result' is never read",
+        ),
+    ]
+    parsed, trace, sdg, catalog, index = _build_trace_context(
+        source,
+        events,
+        6,
+        bug_type="Dead store",
+        bug_description="Value stored to 'result' is never read",
+    )
+    expansion = expand_trace_execution(
+        trace,
+        sdg=sdg,
+        function_catalog=catalog,
+        code_index=index,
+        source_root=source.parent,
+    )
+
+    def unexpected_expansion(*args, **kwargs):
+        raise AssertionError(
+            f"Stage 3 must consume Stage 2 expansion, got {args!r} {kwargs!r}"
+        )
+
+    monkeypatch.setattr(
+        "pipeline.critical_branches.expand_trace_execution",
+        unexpected_expansion,
+    )
+    analysis = analyze_critical_branches(
+        parsed,
+        expansion.trace,
+        sdg,
+        catalog,
+        trace_expansion=expansion,
+    )
+
+    assert analysis.graph_expansion is expansion.graph_expansion
     assert any(
-        branch.function_name == "helper"
-        and branch.status == "expanded"
-        for branch in analysis.path_branches
+        region.function_name == "helper"
+        for region in analysis.execution_regions
     )
 
 
@@ -823,6 +1192,13 @@ def test_stage3_parses_cross_file_internal_callee(
         "}\n",
     )
     events = [
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(target),
+            line_number=3,
+            description="Calling 'helper'",
+            callee="helper",
+        ),
         PathEvent(
             event_kind=EventKind.CONTROL,
             file_path=str(target),
@@ -886,6 +1262,20 @@ def test_stage3_call_depth_limit_marks_expansion_truncated(
     )
     events = [
         PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=9,
+            description="Calling 'middle'",
+            callee="middle",
+        ),
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=6,
+            description="Calling 'leaf'",
+            callee="leaf",
+        ),
+        PathEvent(
             event_kind=EventKind.CONTROL,
             file_path=str(source),
             line_number=10,
@@ -920,10 +1310,10 @@ def test_stage3_call_depth_limit_marks_expansion_truncated(
     expansion = analysis.graph_expansion
     assert expansion is not None
     assert expansion.truncated
-    assert {
-        function.function_name
-        for function in expansion.expanded_functions
-    } == {"middle"}
+    assert any(
+        call.callee == "middle" and call.status == "existing"
+        for call in expansion.call_sites
+    )
     assert any(
         call.callee == "leaf" and call.status == "depth_limited"
         for call in expansion.call_sites
@@ -939,6 +1329,13 @@ def test_stage3_labels_external_call(tmp_path: Path) -> None:
         "}\n",
     )
     events = [
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=2,
+            description="Calling 'std::move'",
+            callee="std::move",
+        ),
         PathEvent(
             event_kind=EventKind.REPORT,
             file_path=str(source),
@@ -971,7 +1368,7 @@ def test_stage3_labels_external_call(tmp_path: Path) -> None:
     )
 
 
-def test_stage3_labels_vendored_call_without_expanding_it(
+def test_stage3_expands_vendored_call_when_source_is_available(
     tmp_path: Path,
 ) -> None:
     target = tmp_path / "target.cpp"
@@ -990,6 +1387,13 @@ def test_stage3_labels_vendored_call_without_expanding_it(
         "}\n",
     )
     events = [
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(target),
+            line_number=3,
+            description="Calling 'vendored'",
+            callee="vendored",
+        ),
         PathEvent(
             event_kind=EventKind.REPORT,
             file_path=str(target),
@@ -1021,8 +1425,8 @@ def test_stage3_labels_vendored_call_without_expanding_it(
         if call.callee == "vendored"
     )
     assert call.kind == "vendored"
-    assert call.status == "vendored_skipped"
-    assert not expansion.expanded_functions
+    assert call.status in {"expanded", "existing"}
+    assert expansion.expanded_functions
 
 
 def test_trace_calls_are_expanded_before_dependency_closure(
@@ -1040,6 +1444,13 @@ def test_trace_calls_are_expanded_before_dependency_closure(
         "}\n",
     )
     events = [
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=6,
+            description="Calling 'unrelated'",
+            callee="unrelated",
+        ),
         PathEvent(
             event_kind=EventKind.CONTROL,
             file_path=str(source),
@@ -1165,6 +1576,679 @@ def test_call_resolver_uses_receiver_type_for_member_method(
         candidate.function.qualified_name
         for candidate in resolution.candidates
     ] == ["B::run"]
+
+
+def test_call_resolver_handles_temporary_receiver_and_free_function(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "temporary_receiver.cpp"
+    source.write_text(
+        "struct Parser {\n"
+        "  Parser();\n"
+        "  int Merge(int value);\n"
+        "  int MergeFromString(int value);\n"
+        "};\n"
+        "int checkInput(int value) { return value; }\n"
+        "struct TextFormat {\n"
+        "  static int Merge(int value);\n"
+        "  static int MergeFromString(int value);\n"
+        "};\n"
+        "Parser::Parser() {}\n"
+        "int Parser::Merge(int value) { return checkInput(value); }\n"
+        "int Parser::MergeFromString(int value) { return Merge(value); }\n"
+        "int TextFormat::Merge(int value) { return Parser().Merge(value); }\n"
+        "int TextFormat::MergeFromString(int value) {\n"
+        "  return Parser().MergeFromString(value);\n"
+        "}\n"
+        "int target(int value) { return TextFormat::MergeFromString(value); }\n",
+    )
+    lines = source.read_text().splitlines()
+    target_line = lines.index(
+        "int target(int value) { return TextFormat::MergeFromString(value); }"
+    ) + 1
+    events = [
+        PathEvent(
+            event_kind=EventKind.REPORT,
+            file_path=str(source),
+            line_number=target_line,
+            description="Result of operation is garbage or undefined",
+        ),
+    ]
+    parsed, _trace, sdg, _catalog, index = _build_trace_context(
+        source,
+        events,
+        target_line,
+        bug_type="Result of operation is garbage or undefined",
+    )
+    resolver = CallResolver(index, sdg, source.parent)
+
+    temporary = resolver.resolve(
+        caller="TextFormat::MergeFromString",
+        callee="Parser().MergeFromString",
+        actual_params=("value",),
+        call_file=str(source),
+        call_line=16,
+    )
+    free_function = resolver.resolve(
+        caller="Parser::Merge",
+        callee="checkInput",
+        actual_params=("value",),
+        call_file=str(source),
+        call_line=12,
+    )
+
+    assert temporary.receiver_type.base == "Parser"
+    assert [
+        candidate.function.qualified_name
+        for candidate in temporary.candidates
+    ] == ["Parser::MergeFromString"]
+    assert free_function.receiver_type == TypeInfo()
+    assert [
+        candidate.function.qualified_name
+        for candidate in free_function.candidates
+    ] == ["checkInput"]
+
+
+def test_call_resolver_infers_chained_member_receiver_type(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "member_chain.cpp"
+    source.write_text(
+        "struct ELIST2 {\n"
+        "  bool empty() const;\n"
+        "};\n"
+        "struct ELIST2_ITERATOR {\n"
+        "  ELIST2* list;\n"
+        "  bool empty();\n"
+        "  bool exchange(ELIST2_ITERATOR* other_it);\n"
+        "};\n"
+        "bool ELIST2::empty() const { return true; }\n"
+        "bool ELIST2_ITERATOR::empty() { return false; }\n"
+        "bool ELIST2_ITERATOR::exchange(ELIST2_ITERATOR* other_it) {\n"
+        "  return list->empty() || other_it->list->empty();\n"
+        "}\n",
+    )
+    events = [
+        PathEvent(
+            event_kind=EventKind.REPORT,
+            file_path=str(source),
+            line_number=12,
+            description="reported bug",
+        ),
+    ]
+    parsed, _trace, sdg, _catalog, index = _build_trace_context(
+        source,
+        events,
+        12,
+        bug_type="Dead store",
+        bug_description="reported bug",
+    )
+    resolver = CallResolver(index, sdg, source.parent)
+
+    direct = resolver.resolve(
+        caller="ELIST2_ITERATOR::exchange",
+        callee="list->empty",
+        actual_params=(),
+        call_file=str(source),
+        call_line=12,
+    )
+    chained = resolver.resolve(
+        caller="ELIST2_ITERATOR::exchange",
+        callee="other_it->list->empty",
+        actual_params=(),
+        call_file=str(source),
+        call_line=12,
+    )
+
+    assert [
+        candidate.function.qualified_name
+        for candidate in direct.candidates
+    ] == ["ELIST2::empty"]
+    assert [
+        candidate.function.qualified_name
+        for candidate in chained.candidates
+    ] == ["ELIST2::empty"]
+
+
+def test_stage2_binds_expanded_call_to_exact_function_id(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "exact_expansion.cpp"
+    source.write_text(
+        "struct Parser {\n"
+        "  Parser();\n"
+        "  int Merge(int value);\n"
+        "  int MergeFromString(int value);\n"
+        "};\n"
+        "int checkInput(int value) { return value; }\n"
+        "struct TextFormat {\n"
+        "  static int Merge(int value);\n"
+        "  static int MergeFromString(int value);\n"
+        "};\n"
+        "Parser::Parser() {}\n"
+        "int Parser::Merge(int value) { return checkInput(value); }\n"
+        "int Parser::MergeFromString(int value) { return Merge(value); }\n"
+        "int TextFormat::Merge(int value) { return Parser().Merge(value); }\n"
+        "int TextFormat::MergeFromString(int value) {\n"
+        "  return Parser().MergeFromString(value);\n"
+        "}\n"
+        "int target(int value) { return TextFormat::MergeFromString(value); }\n",
+    )
+    lines = source.read_text().splitlines()
+    target_line = lines.index(
+        "int target(int value) { return TextFormat::MergeFromString(value); }"
+    ) + 1
+    events = [
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=target_line,
+            description="Calling 'TextFormat::MergeFromString'",
+            callee="TextFormat::MergeFromString",
+        ),
+        PathEvent(
+            event_kind=EventKind.REPORT,
+            file_path=str(source),
+            line_number=target_line,
+            description="Result of operation is garbage or undefined",
+        ),
+    ]
+    parsed, trace, sdg, catalog, index = _build_trace_context(
+        source,
+        events,
+        target_line,
+        bug_type="Result of operation is garbage or undefined",
+    )
+
+    analysis = analyze_critical_branches(
+        parsed,
+        trace,
+        sdg,
+        catalog,
+        code_index=index,
+        source_root=source.parent,
+        max_call_depth=4,
+    )
+
+    expansion = analysis.graph_expansion
+    assert expansion is not None
+    by_callee = {call.callee: call for call in expansion.call_sites}
+    call = by_callee["TextFormat::MergeFromString"]
+    assert call.resolved_function == "TextFormat::MergeFromString"
+    assert call.status == "expanded"
+    assert any(
+        region.caller_function == "target"
+        and region.function_name == "TextFormat::MergeFromString"
+        for region in analysis.execution_regions
+    )
+
+
+def test_strict_trace_stops_at_terminal_report(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "strict_trace.cpp"
+    source.write_text(
+        "int checked(int value) {\n"
+        "  if (value > 0) {\n"
+        "    return -1;\n"
+        "  }\n"
+        "  return 1;\n"
+        "}\n"
+        "int after(int value) { return value + 1; }\n"
+        "int target(int value) {\n"
+        "  int result = checked(value);\n"
+        "  int later = after(value);\n"
+        "  return result + later;\n"
+        "}\n",
+    )
+    events = [
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=9,
+            description="Calling 'checked'",
+            callee="checked",
+        ),
+        PathEvent(
+            event_kind=EventKind.CONTROL,
+            file_path=str(source),
+            line_number=2,
+            description="Taking true branch",
+            branch_condition=True,
+        ),
+        PathEvent(
+            event_kind=EventKind.REPORT,
+            file_path=str(source),
+            line_number=3,
+            description="reported bug",
+        ),
+    ]
+    parsed, trace, sdg, catalog, index = _build_trace_context(
+        source,
+        events,
+        3,
+        bug_type="Dead store",
+        bug_description="reported bug",
+    )
+
+    analysis = analyze_critical_branches(
+        parsed,
+        trace,
+        sdg,
+        catalog,
+        code_index=index,
+        source_root=source.parent,
+    )
+
+    expansion = analysis.graph_expansion
+    assert expansion is not None
+    assert not any(
+        call.callee == "after"
+        for call in expansion.call_sites
+    )
+    assert {
+        region.function_name
+        for region in analysis.execution_regions
+    } == {"target", "checked"}
+    assert {
+        (branch.function_name, branch.line)
+        for branch in analysis.path_branches
+    } == {("checked", 2)}
+
+
+def test_call_refs_recover_nested_same_line_calls(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "nested_calls.cpp"
+    source.write_text(
+        "struct ELIST2 {\n"
+        "  bool empty() const;\n"
+        "};\n"
+        "struct ELIST2_ITERATOR {\n"
+        "  ELIST2* list;\n"
+        "  bool empty();\n"
+        "  bool exchange(ELIST2_ITERATOR* other_it);\n"
+        "};\n"
+        "bool ELIST2::empty() const { return true; }\n"
+        "bool ELIST2_ITERATOR::empty() { return false; }\n"
+        "bool ELIST2_ITERATOR::exchange(ELIST2_ITERATOR* other_it) {\n"
+        "  return list->empty() || other_it->list->empty();\n"
+        "}\n",
+    )
+    events = [
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=12,
+            description="Calling 'ELIST2::empty'",
+            callee="ELIST2::empty",
+        ),
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=12,
+            description="Calling 'ELIST2::empty'",
+            callee="ELIST2::empty",
+        ),
+        PathEvent(
+            event_kind=EventKind.REPORT,
+            file_path=str(source),
+            line_number=13,
+            description="reported bug",
+        ),
+    ]
+    parsed, trace, sdg, catalog, index = _build_trace_context(
+        source,
+        events,
+        13,
+        bug_type="Dead store",
+        bug_description="reported bug",
+    )
+
+    analysis = analyze_critical_branches(
+        parsed,
+        trace,
+        sdg,
+        catalog,
+        code_index=index,
+        source_root=source.parent,
+    )
+
+    calls = [
+        call for call in analysis.graph_expansion.call_sites
+        if call.callee in {"list->empty", "other_it->list->empty"}
+    ]
+    assert {call.callee for call in calls} == {
+        "list->empty",
+        "other_it->list->empty",
+    }
+    assert {
+        call.resolved_function
+        for call in calls
+    } == {"ELIST2::empty"}
+
+
+def test_obvious_libc_call_precedes_project_same_name(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    source = root / "target.cpp"
+    source.write_text(
+        "void* memset(void* value, int, unsigned long);\n"
+        "void target(char* buffer) {\n"
+        "  memset(buffer, 0, 4);\n"
+        "}\n",
+    )
+    fake = root / "unrelated.cpp"
+    fake.write_text(
+        "void* memset(void* value, int, unsigned long) { return value; }\n",
+    )
+    events = [
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=3,
+            description="Calling 'memset'",
+            callee="memset",
+        ),
+        PathEvent(
+            event_kind=EventKind.REPORT,
+            file_path=str(source),
+            line_number=4,
+            description="reported bug",
+        ),
+    ]
+    parsed, trace, sdg, catalog, index = _build_trace_context(
+        source,
+        events,
+        4,
+        bug_type="Dead store",
+        bug_description="reported bug",
+    )
+    project = build_project_syntax_index(root)
+    expansion = expand_trace_execution(
+        trace,
+        sdg=sdg,
+        function_catalog=catalog,
+        code_index=index,
+        source_root=root,
+        project_index=project.index,
+    )
+
+    call = next(
+        item for item in expansion.graph_expansion.call_sites
+        if item.callee == "memset"
+    )
+    assert call.kind == "external"
+    assert call.status == "external_skipped"
+    assert not call.resolved_function
+
+
+def test_true_branch_prunes_unresolved_false_branch_call(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "false_branch_call.cpp"
+    source.write_text(
+        "int unresolved_call(int value);\n"
+        "int reachable_call(int value) { return value + 1; }\n"
+        "int target(int cond, int value) {\n"
+        "  int result = 0;\n"
+        "  if (cond > 0) {\n"
+        "    result = reachable_call(value);\n"
+        "  } else {\n"
+        "    result = unresolved_call(value);\n"
+        "  }\n"
+        "  return result;\n"
+        "}\n",
+    )
+    events = [
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=6,
+            description="Calling 'reachable_call'",
+            callee="reachable_call",
+        ),
+        PathEvent(
+            event_kind=EventKind.CONTROL,
+            file_path=str(source),
+            line_number=5,
+            description="Taking true branch",
+            branch_condition=True,
+        ),
+        PathEvent(
+            event_kind=EventKind.REPORT,
+            file_path=str(source),
+            line_number=10,
+            description="reported bug",
+        ),
+    ]
+    parsed, trace, sdg, catalog, index = _build_trace_context(
+        source,
+        events,
+        10,
+        bug_type="Dead store",
+        bug_description="reported bug",
+    )
+
+    analysis = analyze_critical_branches(
+        parsed,
+        trace,
+        sdg,
+        catalog,
+        code_index=index,
+        source_root=source.parent,
+    )
+
+    branch = trace.branch_anchors[0]
+    assert branch.selected_blocks
+    assert branch.excluded_blocks
+    assert not any(
+        call.callee == "unresolved_call"
+        for call in analysis.graph_expansion.call_sites
+    )
+    assert any(
+        call.callee == "reachable_call"
+        and call.status == "expanded"
+        for call in analysis.graph_expansion.call_sites
+    )
+    assert not any(
+        region.function_name == "unresolved_call"
+        for region in analysis.execution_regions
+    )
+
+
+def test_trace_connectivity_records_links_and_uncertain_calls(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "connectivity.cpp"
+    source.write_text(
+        "int unresolved_call(int value);\n"
+        "int after(int value);\n"
+        "int target(int cond) {\n"
+        "  if (cond > 0) {\n"
+        "    return unresolved_call(1);\n"
+        "  }\n"
+        "  return after(1);\n"
+        "}\n",
+    )
+    events = [
+        PathEvent(
+            event_kind=EventKind.CONTROL,
+            file_path=str(source),
+            line_number=3,
+            description="Taking true branch",
+            branch_condition=True,
+        ),
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=5,
+            description="Calling 'unresolved_call'",
+            callee="unresolved_call",
+        ),
+        PathEvent(
+            event_kind=EventKind.REPORT,
+            file_path=str(source),
+            line_number=5,
+            description="reported bug",
+        ),
+    ]
+    parsed, trace, sdg, catalog, index = _build_trace_context(
+        source,
+        events,
+        5,
+        bug_type="Dead store",
+        bug_description="reported bug",
+    )
+
+    expansion = expand_trace_execution(
+        trace,
+        sdg=sdg,
+        function_catalog=catalog,
+        code_index=index,
+        source_root=source.parent,
+    )
+
+    connectivity = expansion.trace.connectivity
+    assert connectivity is not None
+    assert len(connectivity["anchor_links"]) == 2
+    assert all(
+        link["status"] in {
+            "same_block",
+            "connected",
+            "connected_with_unknown_branches",
+        }
+        for link in connectivity["anchor_links"]
+    )
+    assert any(
+        call["callee"] == "unresolved_call"
+        for call in connectivity["uncertain_calls"]
+    )
+    candidates = expansion.candidate_analysis["call_candidates"]
+    assert any(
+        item["callee"] == "unresolved_call"
+        and item["status"] == "accepted"
+        for item in candidates
+    )
+    assert any(
+        item["callee"] == "after"
+        and item["status"] == "rejected"
+        for item in candidates
+    )
+    assert expansion.trace.to_dict()["connectivity"] == connectivity
+
+
+def test_unknown_branch_calls_are_conditional_not_expanded(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "conditional_calls.cpp"
+    source.write_text(
+        "int alpha(int value) { return value + 1; }\n"
+        "int beta(int value) { return value + 2; }\n"
+        "int target(int cond, int value) {\n"
+        "  if (cond) alpha(value); else beta(value);\n"
+        "  return 0;\n"
+        "}\n",
+    )
+    events = [
+        PathEvent(
+            event_kind=EventKind.REPORT,
+            file_path=str(source),
+            line_number=5,
+            description="reported bug",
+        ),
+    ]
+    parsed, trace, sdg, catalog, index = _build_trace_context(
+        source,
+        events,
+        5,
+        bug_type="Dead store",
+        bug_description="reported bug",
+    )
+
+    expansion = expand_trace_execution(
+        trace,
+        sdg=sdg,
+        function_catalog=catalog,
+        code_index=index,
+        source_root=source.parent,
+    )
+
+    candidates = expansion.candidate_analysis["call_candidates"]
+    assert {
+        (item["callee"], item["execution_certainty"])
+        for item in candidates
+    } == {
+        ("alpha", "may"),
+        ("beta", "may"),
+    }
+    assert not [
+        region for region in expansion.trace.regions
+        if region.discovered_by_call
+    ]
+    assert {
+        item["callee"]
+        for item in expansion.trace.connectivity["uncertain_calls"]
+        if item["uncertainty"] == "conditional_execution"
+    } == {"alpha", "beta"}
+
+
+def test_callee_internal_unknown_branch_is_promoted_to_connectivity(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "callee_branch.cpp"
+    source.write_text(
+        "int alpha(int value) {\n"
+        "  if (value > 0) return 1;\n"
+        "  return 2;\n"
+        "}\n"
+        "int target(int value) {\n"
+        "  int result = alpha(value);\n"
+        "  return result;\n"
+        "}\n",
+    )
+    events = [
+        PathEvent(
+            event_kind=EventKind.CALL,
+            file_path=str(source),
+            line_number=6,
+            description="Calling 'alpha'",
+            callee="alpha",
+        ),
+        PathEvent(
+            event_kind=EventKind.REPORT,
+            file_path=str(source),
+            line_number=7,
+            description="reported bug",
+        ),
+    ]
+    parsed, trace, sdg, catalog, index = _build_trace_context(
+        source,
+        events,
+        7,
+        bug_type="Dead store",
+        bug_description="reported bug",
+    )
+
+    expansion = expand_trace_execution(
+        trace,
+        sdg=sdg,
+        function_catalog=catalog,
+        code_index=index,
+        source_root=source.parent,
+    )
+
+    unknown = expansion.trace.connectivity["unknown_branches"]
+    assert any(
+        item["function_name"] == "alpha"
+        and item["execution_scope"] == "callee"
+        and item["caller_function"] == "target"
+        and item["call_line"] == 6
+        and item["inherited_execution_certainty"] == "reported"
+        for item in unknown
+    )
 
 
 def test_call_resolver_uses_implicit_this_receiver(
@@ -1384,15 +2468,16 @@ def test_stage3_expands_all_virtual_cha_candidates(
 
     expansion = analysis.graph_expansion
     assert expansion is not None
-    assert {
-        function.function_name
-        for function in expansion.expanded_functions
-    } == {"Base::run", "ChildA::run", "ChildB::run"}
+    assert not expansion.expanded_functions
     call = next(
         call for call in expansion.call_sites
         if call.callee == "object->run"
     )
     assert call.resolution_strategy == "member_virtual_cha"
+    assert call.status == "unresolved"
+    assert set(call.resolved_candidates) == {
+        "Base::run", "ChildA::run", "ChildB::run",
+    }
 
 
 def test_stage3_recovers_multiline_call_arguments_for_resolution(

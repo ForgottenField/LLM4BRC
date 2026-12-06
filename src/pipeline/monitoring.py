@@ -1,7 +1,8 @@
-"""Per-stage timing and LLM token accounting for the Stage 1-7 runner."""
+"""Per-stage timing and LLM token accounting for the Stage 1-5 runner."""
 
 from __future__ import annotations
 
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -55,6 +56,7 @@ class LLMCallMetric:
     total_tokens: int
     prompt_chars: int
     completion_chars: int
+    reasoning_chars: int
     response_time_sec: float
     finish_reason: str
     status: str = "ok"
@@ -72,6 +74,7 @@ class LLMCallMetric:
             "total_tokens": self.total_tokens,
             "prompt_chars": self.prompt_chars,
             "completion_chars": self.completion_chars,
+            "reasoning_chars": self.reasoning_chars,
             "response_time_sec": round(self.response_time_sec, 3),
             "finish_reason": self.finish_reason,
             "status": self.status,
@@ -86,6 +89,7 @@ class ExecutionMonitor:
         self.stage_timings: list[StageTiming] = []
         self.llm_calls: list[LLMCallMetric] = []
         self._stage_stack: list[tuple[str, str]] = []
+        self._lock = threading.Lock()
 
     @contextmanager
     def measure(
@@ -100,7 +104,8 @@ class ExecutionMonitor:
         started = time.perf_counter()
         status = "ok"
         error = ""
-        self._stage_stack.append((stage, module))
+        with self._lock:
+            self._stage_stack.append((stage, module))
         try:
             yield measurement
         except Exception as exc:
@@ -108,21 +113,26 @@ class ExecutionMonitor:
             error = f"{type(exc).__name__}: {exc}"
             raise
         finally:
-            self._stage_stack.pop()
-            self.stage_timings.append(StageTiming(
-                stage=stage,
-                module=module,
-                status=status,
-                elapsed_ms=(time.perf_counter() - started) * 1000.0,
-                started_at_utc=started_at,
-                inputs=dict(inputs or {}),
-                outputs=dict(measurement.outputs),
-                error=error,
-            ))
+            with self._lock:
+                self._stage_stack.pop()
+                self.stage_timings.append(StageTiming(
+                    stage=stage,
+                    module=module,
+                    status=status,
+                    elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                    started_at_utc=started_at,
+                    inputs=dict(inputs or {}),
+                    outputs=dict(measurement.outputs),
+                    error=error,
+                ))
 
     @property
     def current_stage(self) -> tuple[str, str]:
-        return self._stage_stack[-1] if self._stage_stack else ("0", "setup")
+        with self._lock:
+            return (
+                self._stage_stack[-1]
+                if self._stage_stack else ("0", "setup")
+            )
 
     def wrap_provider(self, provider):
         return _MeteredProvider(provider, self) if provider is not None else None
@@ -135,7 +145,6 @@ class ExecutionMonitor:
         elapsed: float,
         error: Exception | None = None,
     ) -> None:
-        stage, module = self.current_stage
         usage = getattr(response, "usage", None) or {}
         prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
         completion_tokens = int(usage.get("completion_tokens", 0) or 0)
@@ -145,41 +154,53 @@ class ExecutionMonitor:
             for message in messages
         )
         content = str(getattr(response, "content", "") or "")
-        self.llm_calls.append(LLMCallMetric(
-            sequence=len(self.llm_calls) + 1,
-            stage=stage,
-            module=module,
-            provider=str(getattr(response, "provider", "") or ""),
-            model=str(
-                getattr(response, "model", "")
-                or request.model
-                or ""
-            ),
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
-            prompt_chars=prompt_chars,
-            completion_chars=len(content),
-            response_time_sec=elapsed,
-            finish_reason=str(
-                getattr(response, "finish_reason", "") or ""
-            ),
-            status="error" if error is not None else "ok",
-            error=(
-                f"{type(error).__name__}: {error}"
-                if error is not None else ""
-            ),
-        ))
+        with self._lock:
+            stage, module = (
+                self._stage_stack[-1]
+                if self._stage_stack else ("0", "setup")
+            )
+            self.llm_calls.append(LLMCallMetric(
+                sequence=len(self.llm_calls) + 1,
+                stage=stage,
+                module=module,
+                provider=str(getattr(response, "provider", "") or ""),
+                model=str(
+                    getattr(response, "model", "")
+                    or request.model
+                    or ""
+                ),
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=prompt_tokens + completion_tokens,
+                prompt_chars=prompt_chars,
+                completion_chars=len(content),
+                reasoning_chars=int(
+                    getattr(response, "reasoning_chars", 0) or 0
+                )
+                if response is not None else 0,
+                response_time_sec=elapsed,
+                finish_reason=str(
+                    getattr(response, "finish_reason", "") or ""
+                ),
+                status="error" if error is not None else "ok",
+                error=(
+                    f"{type(error).__name__}: {error}"
+                    if error is not None else ""
+                ),
+            ))
 
     def to_dict(self) -> dict[str, Any]:
+        with self._lock:
+            stage_timings = tuple(self.stage_timings)
+            llm_calls = tuple(self.llm_calls)
         stage_totals: dict[str, float] = {}
-        for record in self.stage_timings:
+        for record in stage_timings:
             stage_totals[record.stage] = (
                 stage_totals.get(record.stage, 0.0)
                 + record.elapsed_ms
             )
         token_by_stage: dict[str, dict[str, int]] = {}
-        for call in self.llm_calls:
+        for call in llm_calls:
             slot = token_by_stage.setdefault(call.stage, {
                 "calls": 0,
                 "prompt_tokens": 0,
@@ -196,21 +217,21 @@ class ExecutionMonitor:
                 for stage, elapsed in sorted(stage_totals.items())
             },
             "stage_timings": [
-                record.to_dict() for record in self.stage_timings
+                record.to_dict() for record in stage_timings
             ],
             "llm": {
-                "call_count": len(self.llm_calls),
+                "call_count": len(llm_calls),
                 "prompt_tokens": sum(
-                    call.prompt_tokens for call in self.llm_calls
+                    call.prompt_tokens for call in llm_calls
                 ),
                 "completion_tokens": sum(
-                    call.completion_tokens for call in self.llm_calls
+                    call.completion_tokens for call in llm_calls
                 ),
                 "total_tokens": sum(
-                    call.total_tokens for call in self.llm_calls
+                    call.total_tokens for call in llm_calls
                 ),
                 "by_stage": token_by_stage,
-                "calls": [call.to_dict() for call in self.llm_calls],
+                "calls": [call.to_dict() for call in llm_calls],
             },
         }
 

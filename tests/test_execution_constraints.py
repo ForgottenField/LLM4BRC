@@ -8,10 +8,17 @@ from types import SimpleNamespace
 
 from csa_analysis import BugPath, EventKind, PathEvent
 from pipeline.critical_branches import CriticalBranchAnalysis
-from pipeline.execution_constraints import build_constraint_representation
+from pipeline.execution_constraints import (
+    ConstraintSequenceStep,
+    PathConstraint,
+    StateTransition,
+    _anchor_assumption_condition,
+    _annotate_ssa_versions,
+    _find_conflicts,
+    build_constraint_representation,
+)
 from pipeline.function_catalog import build_function_catalog
 from pipeline.lite_graph import _build_lite_sdg
-from pipeline.runner import _stage4_constraints
 from pipeline.trace_path import (
     BranchAnchor,
     ExecutedCodeRegion,
@@ -34,6 +41,231 @@ class _CodeModel:
     def lines(self, path: Path):
         del path
         return self.source.read_text(encoding="utf-8").splitlines()
+
+
+def _ssa_constraint(
+    constraint_id: str,
+    line: int,
+    condition: str,
+) -> PathConstraint:
+    return PathConstraint(
+        constraint_id=constraint_id,
+        source="report_anchor",
+        event_numbers=(line,),
+        function_name="target",
+        function_id="fn",
+        file="target.cpp",
+        line=line,
+        node_id=f"n{line}",
+        control_block=line,
+        condition=condition,
+        operator="==",
+        value="true",
+        status="resolved",
+        enforceable=True,
+        region_index=0,
+        invocation_id="target@region0:<root>@0",
+    )
+
+
+def _ssa_sequence(
+    *items: PathConstraint | StateTransition,
+) -> list[ConstraintSequenceStep]:
+    result = []
+    for index, item in enumerate(items, 1):
+        is_constraint = isinstance(item, PathConstraint)
+        result.append(ConstraintSequenceStep(
+            sequence_index=index,
+            step_id=(
+                item.constraint_id
+                if is_constraint else item.transition_id
+            ),
+            kind=(
+                "path_constraint" if is_constraint
+                else "state_transition"
+            ),
+            function_name=item.function_name,
+            file=item.file,
+            line=item.line,
+            description=item.render(),
+            region_index=item.region_index,
+            call_depth=item.call_depth,
+        ))
+    return result
+
+
+def test_ssa_versions_change_across_call_boundaries() -> None:
+    first = _ssa_constraint("P1", 5, "fd.val < 0")
+    call = StateTransition(
+        transition_id="S1",
+        function_name="target",
+        file="target.cpp",
+        line=8,
+        node_id="call",
+        block_id=1,
+        kind="call",
+        subject="call:init",
+        value="init()",
+        expression="init();",
+        region_index=0,
+        invocation_id="target@region0:<root>@0",
+    )
+    second = _ssa_constraint("P2", 12, "fd.val < 0")
+
+    constraints, _ = _annotate_ssa_versions(
+        (first, second),
+        (call,),
+        _ssa_sequence(first, call, second),
+    )
+
+    first_version = dict(constraints[0].symbol_versions)["fd.val"]
+    second_version = dict(constraints[1].symbol_versions)["fd.val"]
+    assert first_version != second_version
+    assert constraints[0].versioned_condition != (
+        constraints[1].versioned_condition
+    )
+
+
+def test_call_assignment_creates_post_call_ssa_version() -> None:
+    first = _ssa_constraint("P1", 5, "slot == UINT8_MAX")
+    call = StateTransition(
+        transition_id="S1",
+        function_name="target",
+        file="target.cpp",
+        line=8,
+        node_id="call",
+        block_id=1,
+        kind="call",
+        subject="slot",
+        value="slot = get_placement(err, size)",
+        expression="slot = get_placement(err, size);",
+        region_index=0,
+        invocation_id="target@region0:<root>@0",
+    )
+    second = _ssa_constraint("P2", 12, "slot == UINT8_MAX")
+
+    constraints, transitions = _annotate_ssa_versions(
+        (first, second),
+        (call,),
+        _ssa_sequence(first, call, second),
+    )
+
+    first_version = dict(constraints[0].symbol_versions)["slot"]
+    second_version = dict(constraints[1].symbol_versions)["slot"]
+    assert first_version != second_version
+    assert transitions[0].pre_state == first_version
+    assert transitions[0].post_state == second_version
+
+
+def test_pointer_assume_event_binds_the_base_pointer() -> None:
+    anchor = BranchAnchor(
+        event_number=2,
+        file="src/f.cc",
+        line=190,
+        function_name="C::C",
+        function_id="fn",
+        condition="c_arg_ != nullptr && c_arg_->context != nullptr",
+        direction=None,
+        description="← Assuming pointer value is null →",
+        event_kinds=("assume",),
+    )
+
+    assert _anchor_assumption_condition(anchor) == "!c_arg_"
+
+
+def test_quoted_boolean_assume_event_binds_the_named_field() -> None:
+    anchor = BranchAnchor(
+        event_number=3,
+        file="src/f.cc",
+        line=1484,
+        function_name="TessBaseAPI::GetBoxText",
+        function_id="fn",
+        condition="!recognition_done_ && Recognize(nullptr) < 0",
+        direction=None,
+        description="← Assuming field 'recognition_done_' is true →",
+        event_kinds=("assume",),
+    )
+
+    assert _anchor_assumption_condition(anchor) == "recognition_done_"
+
+
+def test_ssa_parent_write_invalidates_nested_field_version() -> None:
+    first = _ssa_constraint("P1", 5, "(*err)->arena_size > 0")
+    write = StateTransition(
+        transition_id="S1",
+        function_name="target",
+        file="target.cpp",
+        line=8,
+        node_id="write",
+        block_id=1,
+        kind="write",
+        subject="err",
+        value="replacement",
+        expression="err = replacement;",
+        region_index=0,
+        invocation_id="target@region0:<root>@0",
+    )
+    second = _ssa_constraint("P2", 12, "(*err)->arena_size > 0")
+
+    constraints, transitions = _annotate_ssa_versions(
+        (first, second),
+        (write,),
+        _ssa_sequence(first, write, second),
+    )
+
+    first_version = dict(constraints[0].symbol_versions)[
+        "(*err)->arena_size"
+    ]
+    second_version = dict(constraints[1].symbol_versions)[
+        "(*err)->arena_size"
+    ]
+    assert first_version == "*err.arena_size#0@g0"
+    assert second_version == "err#1@g0"
+    assert transitions[0].pre_state
+    assert transitions[0].post_state == second_version
+
+
+def test_write_through_pointer_under_null_guard_is_bug_effect() -> None:
+    null_check = _ssa_constraint("P1", 5, "!pVal")
+    write = StateTransition(
+        transition_id="S1",
+        function_name="target",
+        file="target.cpp",
+        line=8,
+        node_id="write",
+        block_id=1,
+        kind="write",
+        subject="pVal.db.errCode",
+        value="21",
+        expression="pVal->db->errCode = 21;",
+        region_index=0,
+        invocation_id="target@region0:<root>@0",
+    )
+
+    constraints, transitions = _annotate_ssa_versions(
+        (null_check,),
+        (write,),
+        _ssa_sequence(null_check, write),
+    )
+
+    assert dict(constraints[0].null_symbols)["pVal"] is True
+    assert transitions[0].null_dereference
+    assert transitions[0].null_pointer == "pVal"
+    assert transitions[0].null_pointer_version == "pVal#0@g0"
+
+
+def test_same_source_branch_in_distinct_ssa_versions_has_no_conflict() -> None:
+    first = replace(
+        _ssa_constraint("P1", 5, "flag"),
+        symbol_versions=(("flag", "flag#0@g0"),),
+    )
+    second = replace(
+        _ssa_constraint("P2", 5, "flag"),
+        value="false",
+        symbol_versions=(("flag", "flag#1@g1"),),
+    )
+
+    assert _find_conflicts((first, second)) == []
 
 
 def test_trace_constraints_capture_direction_and_branch_state(
@@ -271,69 +503,6 @@ def test_switch_and_line_jump_anchors_share_representation() -> None:
     assert all(
         item.enforceable for item in representation.path_constraints
     )
-
-
-def test_stage4_solves_trace_constraints_without_segment_assumptions() -> None:
-    class _Analyzer:
-        global_constraint_solution = {"status": "unknown", "contradictions": []}
-
-        @staticmethod
-        def extract_class_names_from_path(parsed):
-            del parsed
-            return []
-
-        @staticmethod
-        def load_global_constraints(source_root, target_classes=None):
-            del source_root, target_classes
-            return ""
-
-    trace = TraceExecution(
-        has_path=True,
-        anchors=(),
-        branch_anchors=(
-            BranchAnchor(
-                event_number=1,
-                file="target.cpp",
-                line=3,
-                function_name="target",
-                function_id="fn",
-                condition="flag",
-                direction=False,
-                event_kinds=("control",),
-                cfg_status="selected",
-                control_block=1,
-                cfg_matched=True,
-            ),
-        ),
-        regions=(),
-        executed_code={},
-        executed_fragments={},
-        branch_decisions={},
-    )
-    parsed = ParsedReport(
-        metadata=ReportMetadata(
-            bug_type="Dead store",
-            bug_file="target.cpp",
-            bug_line=3,
-            function_name="target",
-        ),
-        path_events=[],
-        source_snippets={},
-        raw_html_path="report.html",
-    )
-
-    stage4 = _stage4_constraints(
-        _Analyzer(),
-        parsed,
-        Path("."),
-        trace_execution=trace,
-    )
-
-    assert stage4.hard_constraints == ["flag == false"]
-    assert stage4.cumulative_state["branch:target@L3"] == "not (flag)"
-    assert stage4.constraint_representation is not None
-    assert stage4.status == "unknown"
-    assert stage4.constraint_solution["status"] == "unknown"
 
 
 def test_sequence_places_callee_constraints_before_caller_continuation(

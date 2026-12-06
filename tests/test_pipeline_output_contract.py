@@ -14,18 +14,21 @@ from report_frontend import ReportRef
 def test_batch_summary_persists_unknown_count(tmp_path, monkeypatch) -> None:
     ref = ReportRef(tmp_path / "report-x.html")
 
-    def fake_process_report(args, report_ref):
+    def fake_process_stage1_5(args, report_ref):
         return {
             "report": report_ref.path.name,
             "project": "demo",
             "bug_type": "demo-rule",
             "verdict": "UNKNOWN",
-            "verdict_step": "Step 9",
+            "verdict_step": "Step 5",
             "verdict_reason": "bounded exploration",
             "total_elapsed_sec": 0.1,
         }
 
-    monkeypatch.setattr("pipeline.runner.process_report", fake_process_report)
+    monkeypatch.setattr(
+        "pipeline.stage1_5.process_report_stage1_5",
+        fake_process_stage1_5,
+    )
     summary_path = tmp_path / "batch_summary.json"
     batch.run_batch(SimpleNamespace(batch_summary=str(summary_path)), [ref])
 
@@ -35,20 +38,20 @@ def test_batch_summary_persists_unknown_count(tmp_path, monkeypatch) -> None:
     assert summary["fp"] == 0
 
 
-def test_batch_uses_stage1_7_processor_and_aggregates_llm_usage(
+def test_batch_uses_stage1_5_processor_and_aggregates_llm_usage(
     tmp_path,
     monkeypatch,
 ) -> None:
     ref = ReportRef(tmp_path / "report-x.html")
 
-    def fake_stage1_7(args, report_ref):
+    def fake_stage1_5(args, report_ref):
         del args
         return {
             "report": report_ref.path.name,
             "project": "demo",
             "bug_type": "demo-rule",
             "verdict": "FP",
-            "verdict_step": "Step 7",
+            "verdict_step": "Step 5",
             "verdict_reason": "all paths infeasible",
             "total_elapsed_sec": 0.2,
             "path_space": {
@@ -62,23 +65,23 @@ def test_batch_uses_stage1_7_processor_and_aggregates_llm_usage(
                 "total_tokens": 40,
             },
             "monitoring": {
-                "stage_totals_ms": {"1": 1.0, "7": 2.0},
+                "stage_totals_ms": {"1": 1.0, "5": 2.0},
             },
         }
 
     monkeypatch.setattr(
-        "pipeline.stage1_7.process_report_stage1_7",
-        fake_stage1_7,
+        "pipeline.stage1_5.process_report_stage1_5",
+        fake_stage1_5,
     )
     summary_path = tmp_path / "batch_summary.json"
     summary = batch.run_batch(SimpleNamespace(
         batch_summary=str(summary_path),
-        pipeline_version="stage1-7",
+        pipeline_version="stage1-5",
     ), [ref])
 
     assert summary["fp"] == 1
     assert summary["llm"]["total_tokens"] == 40
-    assert summary["results"][0]["stage_totals_ms"]["7"] == 2.0
+    assert summary["results"][0]["stage_totals_ms"]["5"] == 2.0
 
 
 def test_results_layout_separates_reports_pocs_and_metadata(tmp_path) -> None:

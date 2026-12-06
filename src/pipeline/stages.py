@@ -1,8 +1,7 @@
 """The canonical stage numbering and the deterministic stage drivers.
 
-The classification method uses stable stage numbers. Stage 6 builds exact
-critical-path coverage and Stage 7 selects and solves the resulting path space.
-The authoritative
+The classification method uses stable stage numbers. Stage 3 builds the exact
+critical path space and final Stage 5 selects and solves it. The authoritative
 description of each (inputs, outputs, verdict exits, code locations) is
 ``docs/pipeline-stages.md``.  Every console banner and every ``verdict_step``
 string is generated from ``STAGES`` below, so the labels cannot drift apart.
@@ -39,29 +38,17 @@ logger = get_logger()
 # Canonical stage numbering — the single source of truth
 # ═══════════════════════════════════════════════════════════════════════════════════
 #
-# Historical stage numbers remain stable across refactors; the authoritative
-# description of each (inputs, outputs, verdict exits, code locations) is
+# The authoritative description of each stage is
 # ``docs/pipeline-stages.md``. Every console banner and every ``verdict_step``
 # string is generated from this table.
-#
-# Stage numbers and names are stable; the *keyword phrases* used by
-# ``stage_step`` callers are too — ``tools/summarize_faiss_eval.py`` matches on
-# them (e.g. ``"遍历超限"`` marks a traversal-limit UNKNOWN).
 STAGES: tuple[tuple[int, str], ...] = (
     (1, "报告解析与工程装配"),
     (2, "报告锚定与执行代码提取"),
     (3, "Critical Branch Extraction"),
-    (4, "Constraint sequence solve"),
-    (5, "Semantic Constraint Recovery"),
-    (6, "Critical Path Coverage"),
-    (7, "Path Selection and Constraint Feasibility"),
-    (8, "路径空间收集与压缩"),
-    (9, "路径选择"),
-    (10, "POC 验证与结论"),
+    (4, "Unified Constraint Extraction"),
+    (5, "Path Selection and Constraint Feasibility"),
 )
 _STAGE_NAMES: dict[int, str] = dict(STAGES)
-
-# Later stages keep their historical numbers until their own refactors.
 
 
 def stage_label(n: int) -> str:
@@ -72,9 +59,7 @@ def stage_label(n: int) -> str:
 def stage_step(n: int, suffix: str) -> str:
     """A ``verdict_step`` row: canonical stage prefix + a decisive suffix.
 
-    ``suffix`` names *why* the verdict was reached and is what the eval tooling
-    greps for (``tools/summarize_faiss_eval.py`` matches ``遍历超限``); keep the
-    Chinese keyword phrases in it stable.
+    ``suffix`` names *why* the verdict was reached.
     """
     sep = "" if suffix.startswith("（") else " "
     return f"{stage_label(n)}{sep}{suffix}"

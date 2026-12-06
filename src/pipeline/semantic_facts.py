@@ -191,6 +191,20 @@ class SemanticConstraint:
         if self.kind == "alias":
             return f"alias({self.subject}, {self.summary.get('target', '?')})"
         if self.kind == "function_side_effect":
+            access = str(self.summary.get("memory_access") or "")
+            if access:
+                reads = ", ".join(
+                    str(item)
+                    for item in self.summary.get("memory_reads") or ()
+                ) or "-"
+                writes = ", ".join(
+                    str(item)
+                    for item in self.summary.get("memory_writes") or ()
+                ) or "-"
+                return (
+                    f"{self.summary.get('callee', '?')} "
+                    f"memory_access={access} reads={reads} writes={writes}"
+                )
             return (
                 f"{self.summary.get('callee', '?')} may modify "
                 f"{self.subject}"

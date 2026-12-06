@@ -12,10 +12,9 @@ from types import SimpleNamespace
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from pipeline.execution_constraints import build_constraint_representation
 from pipeline.io import write_json_atomic
 from pipeline.lite_graph import build_lite_graph
-from pipeline.runner import (
+from pipeline.stage_drivers import (
     _stage1_assemble,
     _stage1_parse,
     _stage1_resolve_entry,
@@ -143,6 +142,8 @@ def _analyze(report: Path, project: str, args) -> dict:
         stage1.loaded,
         lite_graph,
         assembled.function_catalog,
+        compile_commands=compile_commands,
+        max_call_depth=args.max_call_depth,
     )
     stage3 = _stage3_slice(
         assembled.sdg,
@@ -153,14 +154,7 @@ def _analyze(report: Path, project: str, args) -> dict:
         trace_execution=stage2.trace,
         function_catalog=assembled.function_catalog,
         lite_graph=lite_graph,
-        compile_commands=compile_commands,
-        max_call_depth=args.max_call_depth,
-    )
-    representation = build_constraint_representation(
-        stage2.trace,
-        critical_analysis=stage3.critical_analysis,
-        sdg=assembled.sdg,
-        function_catalog=assembled.function_catalog,
+        trace_expansion=stage2.expansion,
     )
     recovery_started = time.perf_counter()
     recovery = recover_semantic_constraints(
@@ -168,7 +162,7 @@ def _analyze(report: Path, project: str, args) -> dict:
         source_root,
         trace_execution=stage2.trace,
         critical_analysis=stage3.critical_analysis,
-        constraint_representation=representation,
+        path_constraint_ir=stage3.path_constraint_ir,
         function_catalog=assembled.function_catalog,
         sdg=assembled.sdg,
         code_model=code_model_of(stage1.parsed_report, str(source_root)),
@@ -193,7 +187,7 @@ def _analyze(report: Path, project: str, args) -> dict:
             api_key=provider_config.api_key,
             base_url=args.base_url or provider_config.base_url,
             default_model=model,
-            default_timeout=120.0,
+            default_timeout=None,
         )
         analyzer = FPAnalyzer(
             llm_config=config,

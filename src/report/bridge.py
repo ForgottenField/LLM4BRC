@@ -21,9 +21,9 @@ plainly, because they are the whole reason this file is short:
   no ``error start`` step, no ``Calling 'X'`` wording and no branch direction;
   the rendered dicts simply do not carry those fields, and the stages that look
   for them find nothing and stay conservative.  Inventing values so that
-  CodeQL input "looks like" a CSA path is how a false TP gets certified, and
-  the calibration note in ``CLAUDE.md`` is explicit that the conservative
-  default is what a missing signal must produce.
+  CodeQL input "looks like" a CSA path is how a false TP gets certified;
+  ``docs/report-frontend.md`` therefore requires a missing signal to produce
+  the conservative default.
 """
 
 from __future__ import annotations

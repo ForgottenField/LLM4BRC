@@ -29,7 +29,7 @@ _SAFE_PROJECT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 @dataclass(frozen=True)
 class GraphCacheSettings:
-    enabled: bool = False
+    enabled: bool = True
     root: Path = _DEFAULT_CACHE_ROOT
     max_bytes: int | None = None
     max_age_days: float | None = None
@@ -129,6 +129,48 @@ class GraphCache:
             "sdg": _sdg_fingerprint(sdg),
         }
         return self._context(root, backend, payload, ())
+
+    def prepare_syntax_index(
+        self,
+        source_root: str | Path,
+        source_files: Iterable[str | Path],
+    ) -> GraphCacheContext | None:
+        """Prepare a cache context for a project-wide syntax-only index."""
+        if not self.settings.enabled:
+            return None
+        root = Path(source_root).expanduser().resolve()
+        files = tuple(sorted(
+            {Path(path).expanduser().resolve() for path in source_files},
+            key=str,
+        ))
+        if not files:
+            return None
+        file_state = []
+        for source in files:
+            try:
+                stat = source.stat()
+                relative = source.relative_to(root)
+            except (OSError, ValueError):
+                continue
+            file_state.append({
+                "file": str(relative),
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+            })
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "namespace": "tree-sitter-project-syntax",
+            "project_root": str(root),
+            "analysis": "syntax-only",
+            "files": file_state,
+            "tree_sitter": _tree_sitter_versions(),
+        }
+        return self._context(
+            root,
+            "tree-sitter-syntax",
+            payload,
+            files,
+        )
 
     def _context(
         self,

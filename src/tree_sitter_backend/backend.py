@@ -82,16 +82,19 @@ class TreeSitterBackend:
         *,
         compile_commands: str | Path | None = None,
         preprocess_timeout: float = 30.0,
+        build_analysis: bool = True,
     ) -> CodeIndex:
         """Build a bounded index.
 
         When ``compile_commands`` is supplied, each requested source is
         preprocessed with its exact compile-database entry before parsing.
+        ``build_analysis=False`` builds a syntax-only index and skips CFG,
+        dependency, and lambda-body analysis.
         """
         root = Path(source_root).resolve()
         database = (
             CompileDatabase.load(compile_commands, project_root=root)
-            if compile_commands is not None
+            if compile_commands is not None and build_analysis
             else None
         )
         self._active_view = "configured" if database is not None else "raw"
@@ -140,8 +143,9 @@ class TreeSitterBackend:
                 source_map=source_map,
                 compiler=compiler,
                 language=language,
+                build_analysis=build_analysis,
             )
-            if database is not None:
+            if database is not None and build_analysis:
                 try:
                     raw_text = source_file.read_text(
                         encoding="utf-8", errors="replace",
@@ -412,6 +416,19 @@ class TreeSitterBackend:
                 index, initializers, data, path, qualified,
                 build_analysis=build_analysis,
             )
+        call_sources = []
+        if initializers is not None:
+            call_sources.append(initializers)
+        call_sources.append(body)
+        for call_source in call_sources:
+            index.calls.extend(
+                self._collect_calls(
+                    call_source,
+                    caller=qualified,
+                    default_file=start.file,
+                    data=data,
+                )
+            )
         if not build_analysis:
             return
 
@@ -510,19 +527,6 @@ class TreeSitterBackend:
             initializers=initializers,
         )
         index.graphs[function_id] = graph
-        call_sources = []
-        if initializers is not None:
-            call_sources.append(initializers)
-        call_sources.append(body)
-        for call_source in call_sources:
-            index.calls.extend(
-                self._collect_calls(
-                    call_source,
-                    caller=qualified,
-                    default_file=start.file,
-                    data=data,
-                )
-            )
 
     def _add_type_context(
         self,
@@ -614,6 +618,22 @@ class TreeSitterBackend:
                 is_lambda=True,
             )
             index.functions[function_id] = function_info
+            lambda_body = self._first_child(node, {"compound_statement"})
+            if lambda_body is not None:
+                index.calls.extend(self._collect_calls(
+                    lambda_body,
+                    caller=qualified,
+                    default_file=start.file,
+                    data=data,
+                ))
+                self._collect_lambdas(
+                    index,
+                    lambda_body,
+                    data,
+                    path,
+                    qualified,
+                    build_analysis=build_analysis,
+                )
             if not build_analysis:
                 continue
 
@@ -684,7 +704,6 @@ class TreeSitterBackend:
                     statement_end_line=end_position.line,
                 )
 
-            lambda_body = self._first_child(node, {"compound_statement"})
             if lambda_body is not None:
                 build_cfg(
                     graph,
@@ -692,20 +711,6 @@ class TreeSitterBackend:
                     entry,
                     text_of=lambda syntax: self._node_text(syntax, data),
                     make_node=make_node,
-                )
-                index.calls.extend(self._collect_calls(
-                    lambda_body,
-                    caller=qualified,
-                    default_file=start.file,
-                    data=data,
-                ))
-                self._collect_lambdas(
-                    index,
-                    lambda_body,
-                    data,
-                    path,
-                    qualified,
-                    build_analysis=build_analysis,
                 )
             index.graphs[function_id] = graph
 

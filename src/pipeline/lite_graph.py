@@ -56,7 +56,7 @@ def build_lite_graph(
     source_root: str | Path,
     *,
     enabled: bool = True,
-    max_files: int = 32,
+    max_files: int | None = None,
     timeout: float = 30.0,
     compile_commands: str | Path | None = None,
 ) -> LiteGraphEvidence:
@@ -91,7 +91,9 @@ def build_lite_graph(
                 continue
             source_files.append(resolution.local)
 
-        source_files = list(dict.fromkeys(source_files))[:max_files]
+        source_files = list(dict.fromkeys(source_files))
+        if max_files is not None:
+            source_files = source_files[:max(0, int(max_files))]
         if not source_files:
             return LiteGraphEvidence(
                 True, "", {"source_files": 0},

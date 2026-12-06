@@ -31,9 +31,8 @@ def test_repository_root_is_resolved_from_actual_layout() -> None:
 
 def test_pipeline_submodules_do_not_depend_on_package_initialization_order() -> None:
     import pipeline.batch  # noqa: F401
-    import pipeline.exploration  # noqa: F401
-    import pipeline.runner  # noqa: F401
-    import pipeline.selection  # noqa: F401
+    import pipeline.optional_poc  # noqa: F401
+    import pipeline.stage_drivers  # noqa: F401
 
 
 def test_verdict_vocabulary_serializes_as_existing_strings() -> None:

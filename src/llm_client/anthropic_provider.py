@@ -20,9 +20,9 @@ class ClaudeProvider(LLMProvider):
 
     def __init__(self, config: LLMConfig) -> None:
         super().__init__(config)
-        client_options = {
+        client_options: dict[str, object] = {
             "api_key": config.api_key,
-            "timeout": config.default_timeout,
+            "max_retries": 0,
         }
         if config.base_url:
             client_options["base_url"] = config.base_url
@@ -36,7 +36,14 @@ class ClaudeProvider(LLMProvider):
         start = time.monotonic()
         model = request.model or self._config.default_model or "claude-sonnet-4-20250514"
         max_tokens = request.max_tokens or self._config.default_max_tokens
-        timeout = request.timeout or self._config.default_timeout
+        timeout = (
+            request.timeout
+            if request.timeout is not None
+            else self._config.default_timeout
+        )
+        request_options = {}
+        if timeout is not None:
+            request_options["timeout"] = timeout
 
         normalized = request.normalized_messages()
         system = "\n\n".join(
@@ -56,7 +63,7 @@ class ClaudeProvider(LLMProvider):
                 max_tokens=max_tokens,
                 messages=messages,
                 temperature=request.temperature,
-                timeout=timeout,
+                **request_options,
                 **({"system": system} if system else {}),
             )
         except Exception as exc:
@@ -65,6 +72,11 @@ class ClaudeProvider(LLMProvider):
         elapsed = time.monotonic() - start
         content = "".join(
             block.text for block in response.content if hasattr(block, "text")
+        )
+        reasoning_chars = sum(
+            len(str(getattr(block, "thinking", "") or ""))
+            for block in response.content
+            if getattr(block, "type", "") == "thinking"
         )
         usage = None
         if response.usage:
@@ -78,6 +90,7 @@ class ClaudeProvider(LLMProvider):
             provider="claude",
             usage=usage,
             response_time=elapsed,
+            reasoning_chars=reasoning_chars,
             finish_reason=response.stop_reason,
         )
 

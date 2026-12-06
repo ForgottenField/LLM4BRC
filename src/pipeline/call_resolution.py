@@ -1,7 +1,8 @@
-"""Lightweight function-call target resolution for Stage 3 expansion."""
+"""Lightweight function-call target resolution for Stage 2 expansion."""
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,20 @@ _STANDARD_TYPES = frozenset({
 })
 _IDENTIFIER = r"[A-Za-z_]\w*"
 _QUALIFIED = r"[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*"
+_EXTERNAL_PREFIXES = (
+    "std::",
+    "__builtin_",
+    "__",
+    "operator new",
+    "operator delete",
+)
+_EXTERNAL_NAMES = frozenset({
+    "abort", "calloc", "close", "exit", "fclose", "fopen", "fprintf",
+    "free", "fwrite", "getenv", "malloc", "memcmp", "memcpy", "memmove",
+    "memset", "open", "printf", "realloc", "snprintf", "sprintf",
+    "strcasecmp", "strcmp", "strcpy", "strdup", "strlen", "strncmp",
+    "strncpy", "strtol", "vfprintf", "vsnprintf",
+})
 
 
 @dataclass(frozen=True)
@@ -91,8 +106,11 @@ class CallResolver:
         code_index: CodeIndex,
         sdg: SDG,
         source_root: str | Path,
+        *,
+        project_index: CodeIndex | None = None,
     ) -> None:
         self.code_index = code_index
+        self.project_index = project_index
         self.sdg = sdg
         self.source_root = Path(source_root).resolve()
         self._line_cache: dict[Path, list[str]] = {}
@@ -102,6 +120,19 @@ class CallResolver:
             tuple[str, int], tuple[dict[str, TypeInfo], dict[str, list[str]]],
         ] = {}
         self._hierarchy: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None
+        self._function_indexes: tuple[
+            tuple[FunctionInfo, ...],
+            dict[str, tuple[FunctionInfo, ...]],
+            dict[str, tuple[FunctionInfo, ...]],
+            dict[str, tuple[FunctionInfo, ...]],
+        ] | None = None
+        self._type_context_cache = None
+        self._member_type_cache: dict[
+            tuple[str, str], TypeInfo,
+        ] = {}
+        self._class_fields_cache: dict[
+            str, dict[str, TypeInfo],
+        ] = {}
 
     def resolve(
         self,
@@ -127,6 +158,13 @@ class CallResolver:
             if member_name in aliases:
                 target_name = aliases[member_name][-1]
                 alias_used = True
+
+        if is_obviously_external_call(callee):
+            return CallResolution(
+                strategy="external",
+                confidence="high",
+                diagnostics=(f"known external call {callee}",),
+            )
 
         lookup_name = target_name or callee
         method_name = _short_name(lookup_name)
@@ -177,6 +215,7 @@ class CallResolver:
                 lookup_name,
                 receiver_type,
                 argument_types,
+                allow_free_target=alias_used,
             )
             if score is None:
                 continue
@@ -292,6 +331,8 @@ class CallResolver:
         lookup_name: str,
         receiver_type: TypeInfo,
         argument_types: tuple[TypeInfo, ...],
+        *,
+        allow_free_target: bool = False,
     ) -> tuple[float | None, tuple[str, ...]]:
         reasons: list[str] = []
         score = 0.0
@@ -319,6 +360,8 @@ class CallResolver:
         reasons.extend(signature_reasons)
 
         owner = _owner_class(function.qualified_name)
+        if receiver_type.known and not owner and not allow_free_target:
+            return None, ()
         if receiver_type.known and owner:
             relation = _class_relation(
                 receiver_type.base,
@@ -340,29 +383,93 @@ class CallResolver:
 
     def _name_candidates(self, name: str) -> list[FunctionInfo]:
         wanted = _short_name(name)
-        candidates = [
-            function
-            for function in (
-                *self.code_index.functions.values(),
-                *self.code_index.raw_functions.values(),
-            )
-            if (
-                function.qualified_name == name
-                or function.name == wanted
-                or _short_name(function.qualified_name) == wanted
-            )
-        ]
+        _all, by_exact, by_name, by_short = self._function_index()
+        candidates = list(dict.fromkeys((
+            *by_exact.get(name, ()),
+            *by_name.get(wanted, ()),
+            *by_short.get(wanted, ()),
+        )))
         if candidates:
-            configured = [
-                function for function in candidates
-                if function.view == "configured"
-            ]
-            return configured or candidates
+            return sorted(
+                candidates,
+                key=lambda function: (
+                    function.view != "configured",
+                    function.is_declaration,
+                    function.qualified_name,
+                    function.function_id,
+                ),
+            )
         return [
             _function_info_from_pdg(pdg)
             for pdg in self.sdg.pdgs.values()
             if _short_name(pdg.function_name) == wanted
         ]
+
+    def _all_functions(self) -> tuple[FunctionInfo, ...]:
+        return self._function_index()[0]
+
+    def _function_index(self) -> tuple[
+        tuple[FunctionInfo, ...],
+        dict[str, tuple[FunctionInfo, ...]],
+        dict[str, tuple[FunctionInfo, ...]],
+        dict[str, tuple[FunctionInfo, ...]],
+    ]:
+        if self._function_indexes is not None:
+            return self._function_indexes
+        local = (
+            *self.code_index.functions.values(),
+            *self.code_index.raw_functions.values(),
+        )
+        project = (
+            *(
+                self.project_index.functions.values()
+                if self.project_index is not None else ()
+            ),
+            *(
+                self.project_index.raw_functions.values()
+                if self.project_index is not None else ()
+            ),
+        )
+        seen: set[tuple[str, str, int, int, tuple[str, ...]]] = set()
+        result: list[FunctionInfo] = []
+        for function in (*local, *project):
+            key = (
+                function.qualified_name,
+                _path_key(function.file),
+                function.start_line,
+                function.end_line,
+                function.parameters,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(function)
+        by_exact: dict[str, list[FunctionInfo]] = {}
+        by_name: dict[str, list[FunctionInfo]] = {}
+        by_short: dict[str, list[FunctionInfo]] = {}
+        for function in result:
+            by_exact.setdefault(function.qualified_name, []).append(function)
+            by_name.setdefault(function.name, []).append(function)
+            by_short.setdefault(
+                _short_name(function.qualified_name),
+                [],
+            ).append(function)
+        self._function_indexes = (
+            tuple(result),
+            {key: tuple(values) for key, values in by_exact.items()},
+            {key: tuple(values) for key, values in by_name.items()},
+            {key: tuple(values) for key, values in by_short.items()},
+        )
+        return self._function_indexes
+
+    def _all_type_contexts(self):
+        if self._type_context_cache is not None:
+            return self._type_context_cache
+        result = list(self.code_index.type_contexts)
+        if self.project_index is not None:
+            result.extend(self.project_index.type_contexts)
+        self._type_context_cache = tuple(result)
+        return self._type_context_cache
 
     def _receiver_type(
         self,
@@ -370,18 +477,46 @@ class CallResolver:
         callee: str,
         call_line: int,
     ) -> TypeInfo:
-        match = re.search(
-            rf"({_IDENTIFIER})\s*(?:->|\.)",
+        temporary = re.match(
+            rf"\s*({_QUALIFIED})\s*\([^()]*\)\s*(?:->|\.)",
             callee,
         )
-        if match is None:
+        if temporary is not None:
+            return _parse_type(temporary.group(1))
+        if re.match(r"\s*this\s*(?:->|\.)", callee):
             owner = _owner_class(caller)
-            if owner and "::" not in callee:
+            if owner:
+                return TypeInfo(owner, owner, 1)
+        member = re.match(
+            rf"^(?P<receiver>.+?)\s*(?:->|\.)\s*{_IDENTIFIER}$",
+            callee.strip(),
+        )
+        if member is None:
+            owner = _owner_class(caller)
+            if (
+                owner
+                and "::" not in callee
+                and self._has_member_candidate(owner, callee)
+            ):
                 return TypeInfo(owner, owner, 1)
             return TypeInfo()
-        receiver = match.group(1)
-        env, _aliases = self._caller_environment(caller, call_line)
-        return env.get(receiver, TypeInfo())
+        return self._infer_expression_type(
+            caller,
+            member.group("receiver"),
+            call_line,
+        )
+
+    def _has_member_candidate(self, owner: str, callee: str) -> bool:
+        wanted = _short_name(callee)
+        if not wanted:
+            return False
+        bases, _children = self._hierarchy_maps()
+        owners = {owner, *_ancestors(owner, bases)}
+        return any(
+            _short_name(function.qualified_name) == wanted
+            and _owner_class(function.qualified_name) in owners
+            for function in self._function_index()[3].get(wanted, ())
+        )
 
     def _infer_expression_type(
         self,
@@ -436,10 +571,76 @@ class CallResolver:
                 found.pointer_depth + 1,
                 found.is_reference,
             )
-        identifier = re.match(rf"({_IDENTIFIER})(?:\s*(?:->|\.))?", value)
-        if identifier is not None:
-            return env.get(identifier.group(1), TypeInfo())
+        chain = re.match(
+            rf"\s*({_IDENTIFIER})"
+            rf"((?:\s*(?:->|\.)\s*{_IDENTIFIER})*)\s*$",
+            value,
+        )
+        if chain is not None:
+            inferred = env.get(chain.group(1), TypeInfo())
+            for member in re.findall(
+                rf"(?:->|\.)\s*({_IDENTIFIER})",
+                chain.group(2),
+            ):
+                inferred = self._member_type(inferred, member)
+                if not inferred.known:
+                    break
+            return inferred
         return TypeInfo()
+
+    def _member_type(self, owner: TypeInfo, member: str) -> TypeInfo:
+        if not owner.known:
+            return TypeInfo()
+        base = owner.base or _short_name(owner.text)
+        if not base:
+            return TypeInfo()
+        key = (base, member)
+        if key in self._member_type_cache:
+            return self._member_type_cache[key]
+        bases, _children = self._hierarchy_maps()
+        for candidate in (base, *_ancestors(base, bases)):
+            fields = self._class_fields(candidate)
+            if member in fields:
+                inferred = fields[member]
+                self._member_type_cache[key] = inferred
+                return inferred
+        self._member_type_cache[key] = TypeInfo()
+        return TypeInfo()
+
+    def _class_fields(self, class_name: str) -> dict[str, TypeInfo]:
+        cached = self._class_fields_cache.get(class_name)
+        if cached is not None:
+            return cached
+        fields: dict[str, TypeInfo] = {}
+        contexts = [
+            context for context in self._all_type_contexts()
+            if (
+                _short_name(context.qualified_name) == class_name
+                or context.qualified_name == class_name
+            )
+        ]
+        if contexts:
+            context = min(
+                contexts,
+                key=lambda item: item.end_line - item.start_line,
+            )
+            lines = self._lines(Path(context.file))
+            text = "\n".join(
+                lines[context.start_line - 1:context.end_line]
+            )
+            declaration = re.compile(
+                rf"^\s*(?:const\s+)?"
+                rf"(?P<type>[A-Za-z_]\w*(?:::\w+)*(?:\s*<[^;{{}}]+>)?)"
+                rf"\s*(?P<mods>[*&]*)\s+"
+                rf"(?P<name>{_IDENTIFIER})\s*(?:;|=|\()",
+                re.MULTILINE,
+            )
+            for match in declaration.finditer(text):
+                name = match.group("name")
+                type_text = match.group("type") + match.group("mods")
+                fields.setdefault(name, _parse_type(type_text))
+        self._class_fields_cache[class_name] = fields
+        return fields
 
     def _caller_environment(
         self,
@@ -451,10 +652,7 @@ class CallResolver:
         if cached is not None:
             return cached
         function = next(
-            (
-                item for item in self.code_index.functions.values()
-                if item.qualified_name == caller
-            ),
+            iter(self._function_index()[1].get(caller, ())),
             None,
         )
         env: dict[str, TypeInfo] = {}
@@ -462,6 +660,11 @@ class CallResolver:
         if function is None:
             self._environment_cache[cache_key] = env, aliases
             return env, aliases
+        owner = _owner_class(function.qualified_name)
+        if owner:
+            bases, _children = self._hierarchy_maps()
+            for class_name in reversed((owner, *_ancestors(owner, bases))):
+                env.update(self._class_fields(class_name))
         signature = self.signature(function)
         for parameter in signature.parameters:
             if parameter.name:
@@ -542,7 +745,7 @@ class CallResolver:
         method = _short_name(function.qualified_name)
         if not owner or not method:
             return False
-        for context in self.code_index.type_contexts:
+        for context in self._all_type_contexts():
             if _short_name(context.qualified_name) != owner:
                 continue
             lines = self._lines(Path(context.file))
@@ -660,7 +863,7 @@ class CallResolver:
             return self._hierarchy
         bases: dict[str, set[str]] = {}
         children: dict[str, set[str]] = {}
-        for context in self.code_index.type_contexts:
+        for context in self._all_type_contexts():
             if not context.file:
                 continue
             lines = self._lines(Path(context.file))
@@ -921,6 +1124,22 @@ def _short_name(value: str) -> str:
     return value.split("::")[-1].split("->")[-1].split(".")[-1]
 
 
+def _path_key(value: str) -> str:
+    return os.path.normcase(os.path.normpath(value or ""))
+
+
+def is_obviously_external_call(callee: str) -> bool:
+    """Return whether *callee* names a known libc/compiler boundary."""
+    text = (callee or "").strip()
+    if not text:
+        return False
+    if any(text.startswith(prefix) for prefix in _EXTERNAL_PREFIXES):
+        return True
+    if "->" in text or "." in text:
+        return False
+    return _short_name(text) in _EXTERNAL_NAMES
+
+
 def _owner_class(value: str) -> str:
     parts = value.split("::")
     if len(parts) < 2:
@@ -979,4 +1198,5 @@ __all__ = [
     "FunctionSignature",
     "ResolutionCandidate",
     "TypeInfo",
+    "is_obviously_external_call",
 ]

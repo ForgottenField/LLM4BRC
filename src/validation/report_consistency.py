@@ -125,6 +125,8 @@ class ConditionClaim:
     function_name: str
     source_file: str
     constraint_id: str = ""
+    invocation_id: str = ""
+    symbol_versions: tuple[tuple[str, str], ...] = ()
 
     def describe(self) -> str:
         return (f"{self.condition} → "
@@ -408,6 +410,15 @@ def condition_claims(
         constraint_id = str(
             getattr(constraint, "constraint_id", "") or ""
         )
+        invocation_id = str(
+            getattr(constraint, "invocation_id", "") or ""
+        )
+        symbol_versions = tuple(
+            tuple(item)
+            for item in (
+                getattr(constraint, "symbol_versions", ()) or ()
+            )
+        )
         key = (
             _normalize(condition),
             line,
@@ -425,6 +436,8 @@ def condition_claims(
             function_name=function_name,
             source_file=source_file,
             constraint_id=constraint_id,
+            invocation_id=invocation_id,
+            symbol_versions=symbol_versions,
         ))
     return claims
 
@@ -454,14 +467,23 @@ def detect_report_contradictions(
     if not claims:
         return []
 
-    by_condition: dict[str, list[ConditionClaim]] = {}
+    by_condition: dict[
+        tuple[str, str, tuple[tuple[str, str], ...]],
+        list[ConditionClaim],
+    ] = {}
     for c in claims:
-        by_condition.setdefault(_normalize(c.condition), []).append(c)
+        by_condition.setdefault((
+            c.invocation_id,
+            _normalize(c.condition),
+            c.symbol_versions,
+        ), []).append(c)
 
     events = list(path_events or [])
     contradictions: list[ReportContradiction] = []
     seen: set[tuple] = set()
-    for cond, group in by_condition.items():
+    for (invocation_id, cond, symbol_versions), group in (
+        by_condition.items()
+    ):
         if len(group) < 2:
             continue
         for i, a in enumerate(group):
@@ -471,7 +493,13 @@ def detect_report_contradictions(
                 if (a.function_name, a.source_file) != (b.function_name, b.source_file):
                     continue
                 lo, hi = (a, b) if a.line <= b.line else (b, a)
-                key = (cond, lo.line, hi.line)
+                key = (
+                    invocation_id,
+                    cond,
+                    symbol_versions,
+                    lo.line,
+                    hi.line,
+                )
                 if key in seen:
                     continue
                 variables = _condition_variables(a.condition)
@@ -678,8 +706,8 @@ def _read_source(
 
 _WRITE_PATTERN_SRCS = (
     # assignment, but never the ``==`` of a comparison
-    r"(?<![=!<>+\-*/%&|^])\b{var}\b\s*(?<![=!<>])=(?!=)",
-    r"(\+\+|--)\s*\b{var}\b",
+    r"\b{var}\b\s*(?:=(?!=)|\+=|-=|\*=|/=|%=|&=|\|=|\^=)",
+    r"(?:\+\+|--)\s*(?:(?:[A-Za-z_]\w*|\([^)]*\))\s*(?:->|\.)\s*)*\b{var}\b",
     r"\b{var}\b\s*(\+\+|--)",
     # address taken — a callee may write through the pointer
     r"&\s*\b{var}\b",

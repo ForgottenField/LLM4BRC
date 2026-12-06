@@ -1,11 +1,13 @@
-"""Critical-branch extraction over the Stage 2 execution trace.
+"""Critical-branch and path-space analysis over the Stage 2 execution trace.
 
 Stage 3 separates the branches that merely occur on the reported path from the
 branches whose predicates or controlled statements participate in the backward
 dependency closure of the reported fault state.  The closure is deliberately
 narrower than a Weiser slice: it follows data and control dependencies, call
 arguments, return values, and member-state flows without expanding unrelated
-statements in every function on the path.
+statements in every function on the path. Stage 2 connectivity candidates are
+the branch universe, and the dependency closure supplies the Rican definition
+blocks used to materialize the T/F/N path space.
 """
 
 from __future__ import annotations
@@ -13,19 +15,24 @@ from __future__ import annotations
 import re
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
 
 from graph.pdg.models import PDGNode, SDG, SliceNode, SliceResult
 from graph.pdg.slice_mask import SliceMask
 from pipeline.function_catalog import FunctionCatalog, FunctionTarget
-from pipeline.graph_expansion import (
-    GraphExpansionSummary,
-    OnDemandGraphExpander,
-)
+from pipeline.graph_expansion import GraphExpansionSummary
 from pipeline.stage_profiler import StageProfiler
-from pipeline.trace_path import ExecutedCodeRegion, TraceAnchor, TraceExecution
+from pipeline.trace_expansion import TraceExpansion, expand_trace_execution
+from pipeline.trace_path import (
+    ExecutedCodeRegion,
+    TraceAnchor,
+    TraceExecution,
+    anchor_pdg_name as _anchor_pdg_name,
+    target_pdg_name as _target_pdg_name,
+    trace_executed_nodes as _executed_nodes,
+)
 from tree_sitter_backend.models import FunctionGraph
 
 _QUOTED_RE = re.compile(r"['\"`]([^'\"`]+)['\"`]")
@@ -145,10 +152,19 @@ class BranchFact:
     condition: str
     direction: bool | None = None
     switch_target: str = ""
+    switch_target_line: int = 0
+    switch_target_expression: str = ""
+    switch_is_default: bool = False
     status: str = "path"
     macro_names: tuple[str, ...] = ()
     event_numbers: tuple[int, ...] = ()
     reason: str = ""
+    execution_scope: str = "report_path"
+    execution_certainty: str = "reported"
+    caller_function: str = ""
+    call_line: int = 0
+    call_depth: int = 0
+    source: str = "trace_region"
 
     @property
     def key(self) -> tuple[str, str]:
@@ -166,10 +182,77 @@ class BranchFact:
             "condition": self.condition,
             "direction": self.direction,
             "switch_target": self.switch_target or None,
+            "switch_target_line": self.switch_target_line or None,
+            "switch_target_expression": (
+                self.switch_target_expression or None
+            ),
+            "switch_is_default": self.switch_is_default,
             "status": self.status,
             "macro_names": list(self.macro_names),
             "event_numbers": list(self.event_numbers),
             "reason": self.reason or None,
+            "execution_scope": self.execution_scope,
+            "execution_certainty": self.execution_certainty,
+            "caller_function": self.caller_function or None,
+            "call_line": self.call_line,
+            "call_depth": self.call_depth,
+            "source": self.source,
+        }
+
+
+@dataclass(frozen=True)
+class CallCandidateFact:
+    """One Stage 2 call candidate consumed by Stage 3."""
+
+    candidate_id: str
+    caller: str
+    callee: str
+    file: str
+    line: int
+    status: str
+    execution_certainty: str
+    source: str = ""
+    reason: str = ""
+    report_events: tuple[int, ...] = ()
+    guard_branch_ids: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "candidate_id": self.candidate_id,
+            "caller": self.caller,
+            "callee": self.callee,
+            "file": self.file,
+            "line": self.line,
+            "status": self.status,
+            "execution_certainty": self.execution_certainty,
+            "source": self.source,
+            "reason": self.reason or None,
+            "report_events": list(self.report_events),
+            "guard_branch_ids": list(self.guard_branch_ids),
+        }
+
+
+@dataclass(frozen=True)
+class PrunedBranch:
+    """One branch candidate rejected before path-space construction."""
+
+    branch_id: str
+    function_name: str
+    file: str
+    line: int
+    condition: str
+    reason: str
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "branch_id": self.branch_id,
+            "function_name": self.function_name,
+            "file": self.file,
+            "line": self.line,
+            "condition": self.condition,
+            "reason": self.reason,
+            "detail": self.detail or None,
         }
 
 
@@ -203,7 +286,7 @@ class DependencyNode:
 
 @dataclass(frozen=True)
 class CriticalBranchAnalysis:
-    """Fault roots, path branches, and their dependency closure."""
+    """Fault roots, critical branches, and the realized T/F/N path space."""
 
     bug_type: str
     fault_variables: tuple[FaultVariable, ...]
@@ -215,6 +298,11 @@ class CriticalBranchAnalysis:
     input_variables: tuple[str, ...]
     graph_expansion: GraphExpansionSummary | None = None
     execution_regions: tuple[ExecutedCodeRegion, ...] = ()
+    definition_blocks: dict[str, set[int]] | None = None
+    call_candidates: tuple[CallCandidateFact, ...] = ()
+    pruned_branches: tuple[PrunedBranch, ...] = ()
+    path_space: Any = None
+    candidate_sources: dict[str, int] | None = None
     truncated: bool = False
     diagnostics: tuple[str, ...] = ()
 
@@ -262,6 +350,25 @@ class CriticalBranchAnalysis:
             "execution_functions": sorted({
                 region.function_name for region in self.execution_regions
             }),
+            "definition_block_counts": {
+                function: len(blocks)
+                for function, blocks in sorted(
+                    (self.definition_blocks or {}).items()
+                )
+            },
+            "connectivity_call_candidate_count": len(self.call_candidates),
+            "call_candidates": [
+                candidate.to_dict() for candidate in self.call_candidates
+            ],
+            "pruned_branch_count": len(self.pruned_branches),
+            "pruned_branches": [
+                branch.to_dict() for branch in self.pruned_branches
+            ],
+            "candidate_sources": dict(self.candidate_sources or {}),
+            "path_space": (
+                self.path_space.to_dict(include_patterns=False)
+                if self.path_space is not None else None
+            ),
             "truncated": self.truncated,
             "diagnostics": list(self.diagnostics),
         }
@@ -562,11 +669,21 @@ def analyze_critical_branches(
     source_root: str | Path | None = None,
     compile_commands: str | Path | None = None,
     max_call_depth: int = 3,
+    max_patterns: int = 200_000,
+    max_graph_states: int = 200_000,
+    max_loop_iterations: int = 2,
+    max_loop_paths_per_scc: int = 128,
     profiler: StageProfiler | None = None,
     report_key: str = "",
     project_name: str = "",
+    trace_expansion: TraceExpansion | None = None,
 ) -> CriticalBranchAnalysis:
-    """Extract path branches and the fault-variable dependency closure."""
+    """Extract path branches and the fault-variable dependency closure.
+
+    The normal Stage 1-5 flow passes the Stage 2 ``trace_expansion`` result.
+    The legacy keyword arguments remain for direct callers and expand the trace
+    through the same Stage 2 implementation when it has not already happened.
+    """
     del caller_map  # Trace transitions are more precise than the legacy map.
     report_name = report_key or str(parsed_report.metadata.bug_file)
     project = project_name or (
@@ -601,45 +718,15 @@ def analyze_critical_branches(
                 variable.category for variable in fault_variables
             ],
         )
-    executed = _executed_nodes(trace, function_catalog, sdg)
-    expander = None
-    if code_index is not None and source_root is not None:
-        expander = OnDemandGraphExpander(
-            sdg=sdg,
-            catalog=function_catalog,
-            code_index=code_index,
-            source_root=source_root,
-            compile_commands=compile_commands,
-            max_call_depth=max_call_depth,
-            executed=executed,
-        )
-        expander.seed_functions({
-            _anchor_pdg_name(anchor, function_catalog, sdg)
-            for anchor in trace.anchors
-        } - {""})
+    if (
+        trace_expansion is None
+        and trace.graph_expansion is None
+        and code_index is not None
+        and source_root is not None
+    ):
         with _profile_scope(
             profiler,
-            stage="3",
-            module="sharded_graph_cache_index_load",
-            report=report_name,
-            project=project,
-            inputs={
-                "source_root": str(source_root),
-                "compile_commands": compile_commands,
-                "max_call_depth": max_call_depth,
-            },
-        ) as span:
-            cache_hit = expander.load_sharded_cache()
-            span.set_output(
-                cache_hit=cache_hit,
-                cache_status=expander.cache_status,
-                cache_key=expander.cache_key,
-                cached_function_count=expander.cached_function_count,
-                cache_stats=expander.cache.stats.to_dict(),
-            )
-        with _profile_scope(
-            profiler,
-            stage="3",
+            stage="2",
             module="execution_trace_graph_expansion",
             report=report_name,
             project=project,
@@ -650,13 +737,27 @@ def analyze_critical_branches(
                 "catalog_targets": len(function_catalog.targets),
             },
         ) as span:
-            expander.expand_execution_trace(trace.regions)
-            span.set_output(
-                expanded_functions=len(expander.regions),
-                call_sites=len(expander.summary().call_sites),
-                truncated=expander.truncated,
-                cache_status=expander.cache_status,
+            trace_expansion = expand_trace_execution(
+                trace,
+                sdg=sdg,
+                function_catalog=function_catalog,
+                code_index=code_index,
+                source_root=source_root,
+                compile_commands=compile_commands,
+                max_call_depth=max_call_depth,
             )
+            expansion = trace_expansion.graph_expansion
+            span.set_output(
+                expanded_functions=len(trace_expansion.expanded_regions),
+                call_sites=len(expansion.call_sites) if expansion else 0,
+                truncated=bool(expansion and expansion.truncated),
+                cache_status=(
+                    expansion.cache_status if expansion else "disabled"
+                ),
+            )
+    if trace_expansion is not None:
+        trace = trace_expansion.trace
+    executed = _executed_nodes(trace, function_catalog, sdg)
     with _profile_scope(
         profiler,
         stage="3",
@@ -666,7 +767,10 @@ def analyze_critical_branches(
         inputs={
             "fault_variables": len(fault_variables),
             "executed_functions": len(executed),
-            "expanded_regions": len(expander.regions) if expander else 0,
+            "expanded_regions": (
+                len(trace_expansion.expanded_regions)
+                if trace_expansion is not None else 0
+            ),
             "max_nodes": max_nodes,
         },
     ) as span:
@@ -685,24 +789,6 @@ def analyze_critical_branches(
             }),
             truncated=closure.truncated,
         )
-    if expander is not None:
-        with _profile_scope(
-            profiler,
-            stage="3",
-            module="sharded_graph_cache_store",
-            report=report_name,
-            project=project,
-            inputs={
-                "cache_status": expander.cache_status,
-                "expanded_functions": len(expander.regions),
-            },
-        ) as span:
-            expander.finalize()
-            span.set_output(
-                cache_status=expander.cache_status,
-                cache_key=expander.cache_key,
-                cache_stats=expander.cache.stats.to_dict(),
-            )
     with _profile_scope(
         profiler,
         stage="3",
@@ -711,15 +797,77 @@ def analyze_critical_branches(
         project=project,
         inputs={
             "trace_regions": len(trace.regions),
-            "expanded_regions": len(expander.regions) if expander else 0,
+            "expanded_regions": (
+                len(trace_expansion.expanded_regions)
+                if trace_expansion is not None else 0
+            ),
         },
     ) as span:
-        path_branches = _extract_path_branches(
+        connectivity_branches = _extract_connectivity_branches(
             trace,
             function_catalog,
-            expanded_regions=expander.regions if expander is not None else (),
+        )
+        report_branch_facts = _extract_path_branches(
+            trace,
+            function_catalog,
+        )
+        path_branches = _merge_branch_candidates(
+            report_branch_facts,
+            connectivity_branches,
         )
         span.set_output(path_branches=len(path_branches))
+    pruned_branches = _prune_post_sink_branches(
+        path_branches,
+        trace,
+        function_catalog,
+    )
+    pruned_keys = {
+        (branch.function_name, branch.branch_id.rsplit("::", 1)[-1])
+        for branch in pruned_branches
+    }
+    eligible_path_branches = tuple(
+        branch for branch in path_branches
+        if branch.key not in pruned_keys
+    )
+    call_candidates = _extract_call_candidate_facts(
+        trace,
+        function_catalog,
+    )
+    candidate_sources = {
+        "report_trace_branches": len(report_branch_facts),
+        "connectivity_unknown_branches": sum(
+            "connectivity.unknown_branches" in branch.source
+            for branch in connectivity_branches
+        ),
+        "connectivity_call_guard_branches": sum(
+            "connectivity.call_candidates.guards" in branch.source
+            for branch in connectivity_branches
+        ),
+        "connectivity_call_candidates": len(call_candidates),
+        "merged_path_branches": len(path_branches),
+        "pruned_branches": len(pruned_branches),
+    }
+    definition_blocks = _dependency_definition_blocks(
+        closure.nodes,
+        function_catalog,
+    )
+    from pipeline.path_coverage import build_branch_obligations
+    preliminary_obligations = build_branch_obligations(
+        eligible_path_branches,
+        definition_blocks,
+        function_catalog,
+    )
+    coverage_branch_keys = {
+        branch.key
+        for branch, obligation in zip(
+            eligible_path_branches,
+            preliminary_obligations,
+        )
+        if (
+            obligation.coverage_status == "resolved"
+            and obligation.cover_groups
+        )
+    }
     with _profile_scope(
         profiler,
         stage="3",
@@ -733,12 +881,31 @@ def analyze_critical_branches(
     ) as span:
         by_key = {
             branch.key: branch
-            for branch in path_branches
+            for branch in eligible_path_branches
         }
+        report_function = str(
+            getattr(parsed_report.metadata, "function_name", "") or ""
+        )
         critical_list = [
-            _with_reason(by_key[key], closure.reasons[key])
+            _with_reason(
+                by_key[key],
+                closure.reasons.get(
+                    key,
+                    "path_space_definition_effect",
+                ),
+            )
             for key in by_key
-            if key in closure.reasons
+            if (
+                key in closure.reasons
+                or (
+                    key in coverage_branch_keys
+                    and _critical_branch_is_fault_relevant(
+                        by_key[key],
+                        fault_variables,
+                        report_function,
+                    )
+                )
+            )
         ]
         critical_list.sort(key=lambda branch: (
             branch.file, branch.line, branch.node_id,
@@ -748,7 +915,7 @@ def analyze_critical_branches(
     critical_keys = {branch.key for branch in critical}
     dependency_only = tuple(
         _with_reason(branch, "predicate_mentions_fault_variable")
-        for branch in path_branches
+        for branch in eligible_path_branches
         if branch.key not in critical_keys
         and _branch_depends_on_fault(branch, fault_variables)
     )
@@ -762,15 +929,10 @@ def analyze_critical_branches(
             input_variables.update(pdg.summary.input_variables)
     diagnostics = list(closure.diagnostics)
     expansion_summary = (
-        expander.summary() if expander is not None else None
+        trace_expansion.graph_expansion
+        if trace_expansion is not None else None
     )
-    execution_regions = tuple({
-        (region.function_id, region.start_line, region.end_line): region
-        for region in (
-            *trace.regions,
-            *(expander.regions if expander is not None else ()),
-        )
-    }.values())
+    execution_regions = trace.regions
     if expansion_summary is not None:
         diagnostics.extend(expansion_summary.diagnostics)
     if not fault_variables:
@@ -781,7 +943,12 @@ def analyze_critical_branches(
         diagnostics.append(
             "fault-variable closure reached no branch on the reported path"
         )
-    return CriticalBranchAnalysis(
+    if pruned_branches:
+        diagnostics.append(
+            f"{len(pruned_branches)} branch candidate(s) were pruned "
+            "before path-space construction"
+        )
+    analysis = CriticalBranchAnalysis(
         bug_type=str(getattr(parsed_report.metadata, "bug_type", "") or ""),
         fault_variables=fault_variables,
         path_branches=path_branches,
@@ -792,12 +959,63 @@ def analyze_critical_branches(
         input_variables=tuple(sorted(input_variables)),
         graph_expansion=expansion_summary,
         execution_regions=execution_regions,
+        definition_blocks=definition_blocks,
+        call_candidates=call_candidates,
+        pruned_branches=pruned_branches,
+        candidate_sources=candidate_sources,
         truncated=(
             closure.truncated
             or bool(expansion_summary and expansion_summary.truncated)
         ),
         diagnostics=tuple(diagnostics),
     )
+    from pipeline.path_coverage import analyze_critical_path_space
+    loop_dependency_variables = _stage3_dependency_variables(
+        fault_variables,
+        closure.nodes,
+    )
+    path_space = analyze_critical_path_space(
+        parsed_report,
+        trace,
+        analysis,
+        definition_blocks=definition_blocks,
+        dependency_variables=loop_dependency_variables,
+        sdg=sdg,
+        function_catalog=function_catalog,
+        max_patterns=max_patterns,
+        max_graph_states=max_graph_states,
+        max_loop_iterations=max_loop_iterations,
+        max_loop_paths_per_scc=max_loop_paths_per_scc,
+        semantic_pruning=False,
+    )
+    diagnostics.extend(
+        diagnostic
+        for diagnostic in path_space.diagnostics
+        if diagnostic not in diagnostics
+    )
+    return replace(
+        analysis,
+        path_space=path_space,
+        truncated=analysis.truncated or path_space.truncated,
+        diagnostics=tuple(diagnostics),
+    )
+
+
+def _stage3_dependency_variables(
+    fault_variables: tuple[FaultVariable, ...],
+    dependency_nodes: tuple[DependencyNode, ...],
+) -> dict[str, set[str]]:
+    """Project the Stage 3 closure onto per-function loop variables."""
+    result: dict[str, set[str]] = {}
+    for variable in fault_variables:
+        name = _normalise_variable(variable.name)
+        if variable.function_name and name:
+            result.setdefault(variable.function_name, set()).add(name)
+    for node in dependency_nodes:
+        name = _normalise_variable(node.variable)
+        if node.function_name and name:
+            result.setdefault(node.function_name, set()).add(name)
+    return result
 
 
 def _report_anchors(trace: TraceExecution) -> list[TraceAnchor]:
@@ -1141,6 +1359,534 @@ def _formal_for_reported_argument(
     return ""
 
 
+_NON_DEFINITION_NODE_KINDS = frozenset({
+    "control",
+    "case",
+    "if_cond",
+    "while_cond",
+    "for_cond",
+    "if_branch",
+    "loop_body",
+    "loop_exit",
+    "event",
+})
+
+
+def _extract_connectivity_branches(
+    trace: TraceExecution,
+    catalog: FunctionCatalog,
+) -> tuple[BranchFact, ...]:
+    """Read Stage 2's validated unknown branches and accepted call guards."""
+    connectivity = getattr(trace, "connectivity", None)
+    if not isinstance(connectivity, dict):
+        return ()
+    facts: dict[tuple[str, str], BranchFact] = {}
+    switch_targets = {
+        (anchor.function_id, anchor.switch_target.target_line)
+        for anchor in trace.branch_anchors
+        if (
+            anchor.switch_target is not None
+            and anchor.switch_target.target_line is not None
+        )
+    }
+    for payload in connectivity.get("unknown_branches", ()):
+        if not isinstance(payload, dict):
+            continue
+        if (
+            str(payload.get("function_id", "") or ""),
+            int(payload.get("line", 0) or 0),
+        ) in switch_targets:
+            # The switch control anchor already fixes this successor. A case
+            # node is not an independent boolean branch.
+            continue
+        fact = _branch_from_connectivity_payload(
+            payload,
+            catalog,
+            source="connectivity.unknown_branches",
+        )
+        if fact is not None:
+            facts[fact.key] = fact
+
+    for candidate in connectivity.get("call_candidates", ()):
+        payload = _as_mapping(candidate)
+        if not payload or payload.get("status") != "accepted":
+            continue
+        candidate_id = str(payload.get("candidate_id", "") or "")
+        certainty = str(payload.get("execution_certainty", "may") or "may")
+        for guard in payload.get("guards", ()):
+            guard_payload = _as_mapping(guard)
+            if not guard_payload:
+                continue
+            guard_payload = {
+                **guard_payload,
+                "execution_scope": "call_guard",
+                "inherited_execution_certainty": certainty,
+                "caller_function": payload.get("caller", ""),
+                "call_line": payload.get("line", 0),
+                "reason": (
+                    f"guard of call candidate {candidate_id}: "
+                    f"{payload.get('callee', '')}"
+                ),
+            }
+            fact = _branch_from_connectivity_payload(
+                guard_payload,
+                catalog,
+                source="connectivity.call_candidates.guards",
+            )
+            if fact is not None:
+                facts[fact.key] = _merge_branch_fact(
+                    facts.get(fact.key),
+                    fact,
+                )
+    return tuple(sorted(
+        facts.values(),
+        key=lambda item: (
+            item.file,
+            item.line,
+            item.function_name,
+            item.node_id,
+        ),
+    ))
+
+
+def _branch_from_connectivity_payload(
+    payload: dict[str, Any],
+    catalog: FunctionCatalog,
+    *,
+    source: str,
+) -> BranchFact | None:
+    function_name = str(payload.get("function_name", "") or "")
+    function_id = str(payload.get("function_id", "") or "")
+    line = int(payload.get("line", 0) or 0)
+    if not line:
+        return None
+    target = _resolve_catalog_target(catalog, function_id, function_name)
+    condition = str(payload.get("condition", "") or "")
+    site = None
+    if target is not None:
+        function_id = target.function_id
+        function_name = target.pdg_function_name or target.qualified_name
+        sites = target.control_sites(line)
+        if not sites:
+            sites = target.nearest_control_sites(line)
+        site = sites[0] if len(sites) == 1 else None
+        if site is not None and not condition:
+            condition = next(
+                (
+                    node.text for node in target.graph.nodes
+                    if node.node_id == site.node_id
+                ),
+                "",
+            ) if target.graph is not None else ""
+        file = target.local_file
+        node_id = site.node_id if site is not None else f"line:{line}"
+        block_id = site.block_id if site is not None else 0
+        end_line = site.end_line if site is not None else line
+    else:
+        file = str(payload.get("file", "") or "")
+        node_id = f"line:{line}"
+        block_id = 0
+        end_line = line
+    observed = str(payload.get("observed_outcome", "") or "")
+    known_direction = payload.get("known_direction")
+    direction = (
+        known_direction if isinstance(known_direction, bool)
+        else True if observed == "T"
+        else False if observed == "F"
+        else None
+    )
+    return BranchFact(
+        function_id=function_id,
+        function_name=function_name,
+        file=file,
+        line=line,
+        end_line=end_line,
+        node_id=node_id,
+        block_id=block_id,
+        condition=condition,
+        direction=direction,
+        switch_target=str(payload.get("switch_target", "") or ""),
+        switch_target_line=int(
+            payload.get("switch_target_line", 0) or 0
+        ),
+        switch_target_expression=str(
+            payload.get("switch_target_expression", "") or ""
+        ),
+        switch_is_default=bool(payload.get("switch_is_default", False)),
+        status=str(payload.get("cfg_status", "unknown") or "unknown"),
+        macro_names=(
+            _macro_names(target, line) if target is not None else ()
+        ),
+        event_numbers=tuple(sorted({
+            int(event)
+            for event in payload.get("event_numbers", ())
+            if int(event) > 0
+        })),
+        reason=str(payload.get("reason", "") or ""),
+        execution_scope=str(
+            payload.get("execution_scope", "report_path")
+            or "report_path"
+        ),
+        execution_certainty=str(
+            payload.get(
+                "inherited_execution_certainty",
+                payload.get("execution_certainty", "reported"),
+            )
+            or "reported"
+        ),
+        caller_function=str(payload.get("caller_function", "") or ""),
+        call_line=int(payload.get("call_line", 0) or 0),
+        call_depth=int(payload.get("call_depth", 0) or 0),
+        source=source,
+    )
+
+
+def _extract_call_candidate_facts(
+    trace: TraceExecution,
+    catalog: FunctionCatalog,
+) -> tuple[CallCandidateFact, ...]:
+    """Preserve Stage 2 call candidates and link accepted guards to branches."""
+    connectivity = getattr(trace, "connectivity", None)
+    if not isinstance(connectivity, dict):
+        return ()
+    result: list[CallCandidateFact] = []
+    for candidate in connectivity.get("call_candidates", ()):
+        payload = _as_mapping(candidate)
+        if not payload:
+            continue
+        caller = str(payload.get("caller", "") or "")
+        target = _resolve_catalog_target(catalog, "", caller)
+        if target is not None:
+            caller = target.pdg_function_name or target.qualified_name
+        guard_ids: list[str] = []
+        if payload.get("status") == "accepted":
+            for guard in payload.get("guards", ()):
+                guard_payload = _as_mapping(guard)
+                if not guard_payload:
+                    continue
+                guard_payload = {
+                    **guard_payload,
+                    "execution_scope": "call_guard",
+                    "inherited_execution_certainty": payload.get(
+                        "execution_certainty",
+                        "may",
+                    ),
+                    "caller_function": payload.get("caller", ""),
+                    "call_line": payload.get("line", 0),
+                }
+                fact = _branch_from_connectivity_payload(
+                    guard_payload,
+                    catalog,
+                    source="connectivity.call_candidates.guards",
+                )
+                if fact is not None:
+                    guard_ids.append(
+                        f"{fact.function_name}::{fact.node_id}"
+                    )
+        result.append(CallCandidateFact(
+            candidate_id=str(payload.get("candidate_id", "") or ""),
+            caller=caller,
+            callee=str(payload.get("callee", "") or ""),
+            file=str(payload.get("file", "") or ""),
+            line=int(payload.get("line", 0) or 0),
+            status=str(payload.get("status", "") or ""),
+            execution_certainty=str(
+                payload.get("execution_certainty", "may") or "may"
+            ),
+            source=str(payload.get("source", "") or ""),
+            reason=str(payload.get("reason", "") or ""),
+            report_events=tuple(sorted({
+                int(event)
+                for event in payload.get("report_events", ())
+                if int(event) > 0
+            })),
+            guard_branch_ids=tuple(sorted(set(guard_ids))),
+        ))
+    return tuple(sorted(
+        result,
+        key=lambda item: (
+            item.file,
+            item.line,
+            item.caller,
+            item.candidate_id,
+        ),
+    ))
+
+
+def _prune_post_sink_branches(
+    branches: Iterable[BranchFact],
+    trace: TraceExecution,
+    catalog: FunctionCatalog,
+) -> tuple[PrunedBranch, ...]:
+    """Prune call-result branches whose evaluation follows every report sink.
+
+    A macro may place a control node on the source line of a call. In
+    ``DO(check())`` the call is part of the condition, but its true/false
+    successor is selected only after ``check`` returns. If every report anchor
+    occurs inside that callee and no caller-side report follows the return,
+    the branch is temporally after the reported failure and cannot affect its
+    reachability.
+    """
+    del catalog
+    connectivity = getattr(trace, "connectivity", None)
+    if not isinstance(connectivity, dict):
+        return ()
+    links = {
+        int(link.get("source_event", 0) or 0): link
+        for link in connectivity.get("anchor_links", ())
+        if (
+            isinstance(link, dict)
+            and link.get("kind") == "call_transition"
+        )
+    }
+    if not links:
+        return ()
+    anchors = sorted(trace.anchors, key=lambda anchor: anchor.event_number)
+    reports = [
+        anchor for anchor in anchors
+        if anchor.event_kind == "report"
+    ]
+    result: list[PrunedBranch] = []
+    for branch in branches:
+        call_name = _condition_call_name(branch.condition)
+        if not call_name:
+            continue
+        calls = [
+            anchor for anchor in anchors
+            if (
+                anchor.event_number in links
+                and _anchors_call(anchor)
+                and _same_function(
+                    anchor.function_name,
+                    branch.function_name,
+                )
+                and (anchor.matched_line or anchor.line) == branch.line
+            )
+        ]
+        for call in calls:
+            link = links[call.event_number]
+            target_function = str(
+                link.get("target_function", "") or ""
+            )
+            if not _callee_short_matches(call_name, target_function):
+                continue
+            target_event = int(link.get("target_event", 0) or 0)
+            segment_end = _return_event_after(
+                anchors,
+                target_event,
+                branch.function_name,
+            )
+            callee_reports = [
+                anchor for anchor in reports
+                if target_event <= anchor.event_number < segment_end
+            ]
+            if not callee_reports:
+                continue
+            later_caller_reports = [
+                anchor for anchor in reports
+                if (
+                    anchor.event_number >= segment_end
+                    and _same_function(
+                        anchor.function_name,
+                        branch.function_name,
+                    )
+                )
+            ]
+            if later_caller_reports:
+                continue
+            result.append(PrunedBranch(
+                branch_id=f"{branch.function_name}::{branch.node_id}",
+                function_name=branch.function_name,
+                file=branch.file,
+                line=branch.line,
+                condition=branch.condition,
+                reason="branch_evaluated_after_report_sink",
+                detail=(
+                    f"branch at {branch.file}:{branch.line} is selected "
+                    f"after callee {target_function} returns; report events "
+                    + ", ".join(
+                        str(anchor.event_number)
+                        for anchor in callee_reports
+                    )
+                    + " occur before that evaluation"
+                ),
+            ))
+            break
+    return tuple(result)
+
+
+def _condition_call_name(condition: str) -> str:
+    calls = _all_call_arguments(condition)
+    return calls[0][0] if calls else ""
+
+
+def _anchors_call(anchor: TraceAnchor) -> bool:
+    return bool(
+        anchor.event_kind == "call"
+        or anchor.callee
+        or "calling " in anchor.description.lower()
+    )
+
+
+def _callee_short_matches(left: str, right: str) -> bool:
+    left_short = _short_function_name(left)
+    right_short = _short_function_name(right)
+    return bool(
+        left_short
+        and right_short
+        and left_short == right_short
+    )
+
+
+def _same_function(left: str, right: str) -> bool:
+    return _short_function_name(left) == _short_function_name(right)
+
+
+def _return_event_after(
+    anchors: list[TraceAnchor],
+    target_event: int,
+    caller_function: str,
+) -> int:
+    for anchor in anchors:
+        if anchor.event_number < target_event:
+            continue
+        if _same_function(anchor.function_name, caller_function):
+            return anchor.event_number
+    return max(
+        (anchor.event_number for anchor in anchors),
+        default=target_event,
+    ) + 1
+
+
+def _merge_branch_candidates(
+    *groups: Iterable[BranchFact],
+) -> tuple[BranchFact, ...]:
+    facts: dict[tuple[str, str], BranchFact] = {}
+    for group in groups:
+        for branch in group:
+            facts[branch.key] = _merge_branch_fact(
+                facts.get(branch.key),
+                branch,
+            )
+    return tuple(sorted(
+        facts.values(),
+        key=lambda item: (
+            item.file,
+            item.line,
+            item.function_name,
+            item.node_id,
+        ),
+    ))
+
+
+def _merge_branch_fact(
+    current: BranchFact | None,
+    incoming: BranchFact,
+) -> BranchFact:
+    if current is None:
+        return incoming
+    preferred = (
+        incoming
+        if (
+            incoming.direction is not None
+            and current.direction is None
+        )
+        else current
+    )
+    other = current if preferred is incoming else incoming
+    sources = tuple(dict.fromkeys((current.source, incoming.source)))
+    return replace(
+        preferred,
+        event_numbers=tuple(sorted(set(
+            (*current.event_numbers, *incoming.event_numbers)
+        ))),
+        reason=preferred.reason or other.reason,
+        source="+".join(sources),
+        execution_scope=(
+            "report_path"
+            if "report_path" in {
+                current.execution_scope,
+                incoming.execution_scope,
+            }
+            else preferred.execution_scope
+        ),
+    )
+
+
+def _dependency_definition_blocks(
+    dependencies: Iterable[DependencyNode],
+    catalog: FunctionCatalog,
+) -> dict[str, set[int]]:
+    """Project dependency-closure definitions onto CFG blocks."""
+    result: dict[str, set[int]] = {}
+    for dependency in dependencies:
+        if dependency.kind in _NON_DEFINITION_NODE_KINDS:
+            continue
+        if (
+            not dependency.variable
+            and dependency.kind not in {"call_expr", "return"}
+        ):
+            continue
+        target = _resolve_catalog_target(
+            catalog,
+            "",
+            dependency.function_name,
+        )
+        if target is None or dependency.line <= 0:
+            continue
+        blocks = result.setdefault(dependency.function_name, set())
+        for binding in target.source_bindings(dependency.line):
+            blocks.update(binding.cfg_block_ids)
+        graph = target.graph
+        if graph is None:
+            continue
+        blocks.update(
+            node.block_id for node in graph.nodes
+            if node.line <= dependency.line <= node.end_line
+        )
+        blocks.update(
+            block.block_id for block in graph.basic_blocks
+            if block.start_line <= dependency.line <= block.end_line
+        )
+    return result
+
+
+def _resolve_catalog_target(
+    catalog: FunctionCatalog,
+    function_id: str,
+    function_name: str,
+) -> FunctionTarget | None:
+    if function_id:
+        target = catalog.target(function_id)
+        if target is not None:
+            return target
+    wanted = _short_function_name(function_name)
+    if not wanted:
+        return None
+    matches = [
+        target for target in catalog.targets.values()
+        if wanted in {
+            _short_function_name(target.qualified_name),
+            _short_function_name(target.pdg_function_name),
+            _short_function_name(target.raw_function_name),
+        }
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _short_function_name(value: str) -> str:
+    normalized = (value or "").replace("->", "::").replace(".", "::")
+    return normalized.rsplit("::", 1)[-1].split("<", 1)[0]
+
+
+def _as_mapping(value) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if hasattr(value, "to_dict"):
+        return dict(value.to_dict())
+    return {}
+
+
 def _extract_path_branches(
     trace: TraceExecution,
     catalog: FunctionCatalog,
@@ -1156,13 +1902,33 @@ def _extract_path_branches(
         for node in target.graph.nodes:
             if node.kind not in {"control", "case"}:
                 continue
+            if node.kind == "case":
+                # Case nodes mark switch successors rather than boolean
+                # predicates. The report-fixed switch edge is enforced by
+                # the switch control node.
+                continue
             if node.block_id not in reached:
+                continue
+            if (
+                region.trace_end_line > 0
+                and node.line > region.trace_end_line
+            ):
+                continue
+            if (
+                region.trace_anchor_count == 0
+            ):
                 continue
             anchors = _branch_anchors_for_site(
                 trace.branch_anchors,
                 target,
                 node.line,
+                node.block_id,
             )
+            if not anchors and not any(
+                node.line <= line <= max(node.end_line, node.line)
+                for line in region.trace_branch_lines
+            ):
+                continue
             direction = _unique_direction(anchors)
             status = (
                 "selected"
@@ -1185,11 +1951,26 @@ def _extract_path_branches(
                 condition=node.text,
                 direction=direction,
                 switch_target=_switch_label(anchors),
+                switch_target_line=_switch_target_line(anchors),
+                switch_target_expression=_switch_target_expression(anchors),
+                switch_is_default=_switch_is_default(anchors),
                 status=status,
                 macro_names=_macro_names(target, node.line),
                 event_numbers=tuple(sorted({
                     anchor.event_number for anchor in anchors
                 })),
+                execution_scope=(
+                    "report_path"
+                    if region.trace_anchor_count > 0 else "callee"
+                ),
+                execution_certainty=(
+                    "reported"
+                    if region.trace_anchor_count > 0 else "may"
+                ),
+                caller_function=region.caller_function,
+                call_line=region.call_line,
+                call_depth=region.call_depth,
+                source="trace_region",
             )
     return tuple(sorted(
         facts.values(),
@@ -1366,7 +2147,7 @@ def _dependency_closure(
                     sdg,
                 )
             for definition in definitions:
-                if (pdg.function_name, definition) in executed:
+                if definition in executed.get(pdg.function_name, set()):
                     node_queue.append((
                         pdg.function_name,
                         definition,
@@ -1575,32 +2356,6 @@ def _trace_call_edges(
     if not edges and len(trace_functions) > 1:
         diagnostics.append("trace exposed no cross-function call transition")
     return tuple(edges), tuple(diagnostics)
-
-
-def _executed_nodes(
-    trace: TraceExecution,
-    catalog: FunctionCatalog,
-    sdg: SDG,
-) -> dict[str, set[str]]:
-    executed: dict[str, set[str]] = {}
-    for region in trace.regions:
-        target = catalog.target(region.function_id)
-        if target is None or target.graph is None:
-            continue
-        pdg_name = _target_pdg_name(target, sdg)
-        if not pdg_name:
-            continue
-        reached = set(region.reachable_blocks)
-        executed.setdefault(pdg_name, set()).update(
-            node.node_id
-            for node in target.graph.nodes
-            if node.block_id in reached
-        )
-    for anchor in trace.anchors:
-        pdg_name = _anchor_pdg_name(anchor, catalog, sdg)
-        if pdg_name:
-            executed.setdefault(pdg_name, set()).update(anchor.pdg_node_ids)
-    return executed
 
 
 def _catalog_graphs(
@@ -2115,11 +2870,18 @@ def _branch_anchors_for_site(
     anchors,
     target: FunctionTarget,
     line: int,
+    control_block: int | None = None,
 ):
     return tuple(
         anchor for anchor in anchors
         if anchor.function_id == target.function_id
-        and anchor.line == line
+        and (
+            anchor.line == line
+            or (
+                control_block is not None
+                and anchor.control_block == control_block
+            )
+        )
     )
 
 
@@ -2139,6 +2901,39 @@ def _switch_label(anchors) -> str:
     return next(iter(labels)) if len(labels) == 1 else ""
 
 
+def _switch_target_line(anchors) -> int:
+    lines = {
+        anchor.switch_target.target_line
+        for anchor in anchors
+        if (
+            anchor.switch_target is not None
+            and anchor.switch_target.target_line is not None
+        )
+    }
+    return next(iter(lines)) if len(lines) == 1 else 0
+
+
+def _switch_target_expression(anchors) -> str:
+    expressions = {
+        anchor.switch_target.expression
+        for anchor in anchors
+        if (
+            anchor.switch_target is not None
+            and anchor.switch_target.expression
+        )
+    }
+    return next(iter(expressions)) if len(expressions) == 1 else ""
+
+
+def _switch_is_default(anchors) -> bool:
+    values = {
+        anchor.switch_target.is_default
+        for anchor in anchors
+        if anchor.switch_target is not None
+    }
+    return len(values) == 1 and next(iter(values))
+
+
 def _branch_depends_on_fault(
     branch: BranchFact,
     variables: tuple[FaultVariable, ...],
@@ -2147,6 +2942,20 @@ def _branch_depends_on_fault(
         _matches_any(branch.condition, [variable.name])
         for variable in variables
     )
+
+
+def _critical_branch_is_fault_relevant(
+    branch: BranchFact,
+    fault_variables: tuple[FaultVariable, ...],
+    report_function: str,
+) -> bool:
+    """Keep coverage branches that can affect the reported fault state."""
+    if (
+        report_function
+        and _same_function(branch.function_name, report_function)
+    ):
+        return True
+    return _branch_depends_on_fault(branch, fault_variables)
 
 
 def _with_reason(branch: BranchFact, reason: str) -> BranchFact:
@@ -2161,10 +2970,19 @@ def _with_reason(branch: BranchFact, reason: str) -> BranchFact:
         condition=branch.condition,
         direction=branch.direction,
         switch_target=branch.switch_target,
+        switch_target_line=branch.switch_target_line,
+        switch_target_expression=branch.switch_target_expression,
+        switch_is_default=branch.switch_is_default,
         status=branch.status,
         macro_names=branch.macro_names,
         event_numbers=branch.event_numbers,
         reason=reason,
+        execution_scope=branch.execution_scope,
+        execution_certainty=branch.execution_certainty,
+        caller_function=branch.caller_function,
+        call_line=branch.call_line,
+        call_depth=branch.call_depth,
+        source=branch.source,
     )
 
 
@@ -2174,27 +2992,6 @@ def _macro_names(target: FunctionTarget, line: int) -> tuple[str, ...]:
         for source in target.source_bindings(line)
         for macro in source.macro_names
     }))
-
-
-def _target_pdg_name(target: FunctionTarget, sdg: SDG) -> str:
-    if target.pdg_function_name in sdg.pdgs:
-        return target.pdg_function_name
-    pdg = sdg.get_pdg(target.qualified_name)
-    return pdg.function_name if pdg is not None else ""
-
-
-def _anchor_pdg_name(
-    anchor: TraceAnchor,
-    catalog: FunctionCatalog,
-    sdg: SDG,
-) -> str:
-    target = catalog.target(anchor.function_id)
-    if target is not None:
-        name = _target_pdg_name(target, sdg)
-        if name:
-            return name
-    pdg = sdg.get_pdg(anchor.function_name)
-    return pdg.function_name if pdg is not None else ""
 
 
 def _evidence_pdg_name(
@@ -2248,9 +3045,11 @@ def _bug_category(bug_type: str) -> str:
 
 __all__ = [
     "BranchFact",
+    "CallCandidateFact",
     "CriticalBranchAnalysis",
     "DependencyNode",
     "FaultVariable",
+    "PrunedBranch",
     "analyze_critical_branches",
     "extract_fault_variables",
 ]

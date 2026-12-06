@@ -32,6 +32,15 @@ class TestOpenAIProviderHappyPath:
         assert response.provider == "gpt"
         assert response.model == "gpt-4o"
         assert response.usage is not None
+        MockOpenAI.assert_called_once_with(
+            api_key=gpt_config.api_key,
+            base_url=None,
+            max_retries=0,
+        )
+        request_options = (
+            mock_client.chat.completions.create.call_args.kwargs
+        )
+        assert "timeout" not in request_options
 
     @patch("llm_client.openai_provider.OpenAI")
     def test_send_with_custom_model(self, MockOpenAI, gpt_config):
@@ -46,7 +55,6 @@ class TestOpenAIProviderHappyPath:
 
         assert response.content == "Mock GPT response"
         assert response.model == "gpt-4-turbo"
-
 
 class TestOpenAIProviderErrors:
     """Error-handling tests for OpenAIProvider."""

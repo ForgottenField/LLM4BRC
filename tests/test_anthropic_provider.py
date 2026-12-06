@@ -32,6 +32,12 @@ class TestClaudeProviderHappyPath:
         assert response.provider == "claude"
         assert response.model == "claude-sonnet-4-20250514"
         assert response.usage is not None
+        MockAnthropic.assert_called_once_with(
+            api_key=claude_config.api_key,
+            max_retries=0,
+        )
+        request_options = mock_client.messages.create.call_args.kwargs
+        assert "timeout" not in request_options
 
     @patch("llm_client.anthropic_provider.Anthropic")
     def test_send_with_custom_params(self, MockAnthropic, claude_config):

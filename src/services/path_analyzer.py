@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from pathlib import Path
 
-from llm_client.base import LLMConfig, LLMRequest, LLMProvider
+from llm_client.base import (
+    LLMConfig,
+    LLMProvider,
+    LLMRequest,
+    current_force_no_thinking,
+    current_llm_thinking_mode,
+)
 from llm_client.factory import ProviderFactory
 
 from report.bridge import to_parsed_report
@@ -24,13 +31,8 @@ from prompts.templates import (
 from report.source_context import SourceContextExtractor
 from services import (
     ConstraintCompletionService,
-    PathSelectionService,
     ReportContextService,
     SemanticAnalysisService,
-)
-from services.path_selection_service import (
-    PathSelectionUnavailable,
-    PathSpaceExhausted,
 )
 from graph.pdg.augment import augment_pdg_sdg
 from graph.pdg.loader import load_pdg
@@ -38,18 +40,8 @@ from graph.pdg.models import SDG
 from semantic.entry_closure import (
     render_entry_closure as _render_entry_closure,
 )
-from common.conditions import merge_state as _merge_state
-from path.selection_utils import (
-    selected_candidate_index as _selected_candidate_index,
-)
 from path.rendering import (
-    MAX_RENDERED_DECISIONS as _MAX_RENDERED_DECISIONS,
-    MAX_RENDERED_STATE_CHARS as _MAX_RENDERED_STATE_CHARS,
-    clip_state as _clip_state,
-    format_blocked_paths as _format_blocked_paths,
-    format_candidates as _format_candidates,
     format_selected_branch_blueprint as _format_selected_branch_blueprint,
-    format_selected_decisions as _format_selected_decisions,
 )
 from common.llm_response import (
     extract_code as _extract_code_response,
@@ -76,10 +68,6 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "FPAnalyzer",
-    "PathSelectionUnavailable",
-    "PathSpaceExhausted",
-    "_merge_state",
-    "_selected_candidate_index",
 ]
 
 _DEFAULT_MODEL = "deepseek-chat"
@@ -635,15 +623,23 @@ class FPAnalyzer:
     # Keep the historical private API as class attributes for callers and
     # tests that invoke these helpers through ``FPAnalyzer``. The
     # implementations live in :mod:`path.rendering`.
-    _MAX_RENDERED_DECISIONS = _MAX_RENDERED_DECISIONS
-    _MAX_RENDERED_STATE_CHARS = _MAX_RENDERED_STATE_CHARS
-    _format_blocked_paths = staticmethod(_format_blocked_paths)
-    _clip_state = staticmethod(_clip_state)
-    _format_selected_decisions = staticmethod(_format_selected_decisions)
-    _format_candidates = staticmethod(_format_candidates)
     _format_selected_branch_blueprint = staticmethod(
         _format_selected_branch_blueprint
     )
+
+    @property
+    def _last_llm_response_metadata(self) -> dict[str, object]:
+        local = getattr(self, "_llm_metadata_local", None)
+        return dict(getattr(local, "metadata", {}) or {})
+
+    @_last_llm_response_metadata.setter
+    def _last_llm_response_metadata(
+        self,
+        value: dict[str, object],
+    ) -> None:
+        if not hasattr(self, "_llm_metadata_local"):
+            self._llm_metadata_local = threading.local()
+        self._llm_metadata_local.metadata = value
 
     def __init__(
         self,
@@ -687,6 +683,10 @@ class FPAnalyzer:
         self._lite_evidence = ""
         self._global_constraint_bundle = None
         self._global_constraint_solution = None
+        self._thinking_override: bool | None = None
+        self._reasoning_effort_override: str | None = None
+        self._llm_metadata_local = threading.local()
+        self._last_llm_response_metadata = {}
 
         # Load PDG if provided
         if self._sdg is None and pdg_path:
@@ -763,42 +763,6 @@ class FPAnalyzer:
             target_classes=target_classes,
         )
 
-    def select_combination_segments(
-        self,
-        analysis_result: AnalysisResult,
-        completed: CompletedPath,
-        segments: list,
-        path_space: dict,
-        combo: tuple,
-    ) -> list[dict] | None:
-        return self._select_combination_segments(
-            analysis_result, completed, segments, path_space, combo,
-        )
-
-    def select_feasible_path_segments(
-        self,
-        analysis_result: AnalysisResult,
-        completed: CompletedPath,
-        slice_mask: SliceMask | None = None,
-        max_rounds: int = 3,
-        segments: list | None = None,
-        cfg_cache: dict | None = None,
-        hard_constraints: list[str] | None = None,
-        blocked_paths: list[str] | None = None,
-        blocked_candidates: list[dict] | None = None,
-    ) -> list[dict] | None:
-        return self._select_feasible_path_segments(
-            analysis_result,
-            completed,
-            slice_mask=slice_mask,
-            max_rounds=max_rounds,
-            segments=segments,
-            cfg_cache=cfg_cache,
-            hard_constraints=hard_constraints,
-            blocked_paths=blocked_paths,
-            blocked_candidates=blocked_candidates,
-        )
-
     def complete_constraints(
         self,
         analysis_result: AnalysisResult,
@@ -816,8 +780,14 @@ class FPAnalyzer:
         system_prompt: str,
         user_prompt: str,
         max_tokens: int | None = None,
+        thinking: bool | None = None,
     ) -> str:
-        return self._call_llm(system_prompt, user_prompt, max_tokens=max_tokens)
+        return self._call_llm(
+            system_prompt,
+            user_prompt,
+            max_tokens=max_tokens,
+            thinking=thinking,
+        )
 
     def solve_semantic_obligations(
         self,
@@ -1010,67 +980,6 @@ class FPAnalyzer:
     # Step 4: Segment-by-Segment Feasible Path Selection
     # ------------------------------------------------------------------
 
-    def _check_global_path_consistency(
-        self,
-        analysis_result: AnalysisResult,
-        completed: CompletedPath,
-        selections: list[dict],
-        constraints_str: str,
-        global_constraints: str,
-        segments: list | None = None,
-    ) -> dict:
-        """Delegate the global merge check to the path-selection service."""
-        return PathSelectionService(self).check_global_consistency(
-            analysis_result=analysis_result,
-            completed=completed,
-            selections=selections,
-            constraints_str=constraints_str,
-            global_constraints=global_constraints,
-            segments=segments,
-        )
-
-    def _select_combination_segments(
-        self,
-        analysis_result: AnalysisResult,
-        completed: CompletedPath,
-        segments: list,
-        path_space: dict,
-        combo: tuple,
-    ) -> list[dict] | None:
-        """Build and conflict-check one deterministic path combination."""
-        return PathSelectionService(self).select_combination(
-            analysis_result,
-            completed,
-            segments,
-            path_space,
-            combo,
-        )
-
-    def _select_feasible_path_segments(
-        self,
-        analysis_result: AnalysisResult,
-        completed: CompletedPath,
-        slice_mask: SliceMask | None = None,
-        max_rounds: int = 3,
-        segments: list | None = None,
-        cfg_cache: dict | None = None,
-        hard_constraints: list[str] | None = None,
-        blocked_paths: list[str] | None = None,
-        blocked_candidates: list[dict] | None = None,
-    ) -> list[dict] | None:
-        """Select a globally feasible path with conflict-driven learning."""
-        return PathSelectionService(self).select_feasible(
-            analysis_result,
-            completed,
-            slice_mask=slice_mask,
-            max_rounds=max_rounds,
-            segments=segments,
-            cfg_cache=cfg_cache,
-            hard_constraints=hard_constraints,
-            blocked_paths=blocked_paths,
-            blocked_candidates=blocked_candidates,
-        )
-
     @property
     def global_constraint_bundle(self):
         return self._global_constraint_bundle
@@ -1078,60 +987,6 @@ class FPAnalyzer:
     @property
     def global_constraint_solution(self) -> dict | None:
         return self._global_constraint_solution
-
-    # ------------------------------------------------------------------
-    # conflict-driven path selection
-    # ------------------------------------------------------------------
-
-    def _select_all_segments(
-        self,
-        segments: list,
-        shortest_pc: object,
-        constraints_str: str,
-        parsed: object,
-        global_constraints: str,
-        hard_constraints: list[str] | None = None,
-        blocked_paths: list[str] | None = None,
-        blocked_candidates: list[dict] | None = None,
-    ) -> dict[int, dict] | None:
-        """Compatibility wrapper for the extracted selection service."""
-        return PathSelectionService(self)._select_all_segments(
-            segments=segments,
-            shortest_pc=shortest_pc,
-            constraints_str=constraints_str,
-            parsed=parsed,
-            global_constraints=global_constraints,
-            hard_constraints=hard_constraints,
-            blocked_paths=blocked_paths,
-            blocked_candidates=blocked_candidates,
-        )
-
-    def _reselect_conflicting(
-        self,
-        segments: list,
-        current_selections: dict[int, dict],
-        conflict_segs: set[int],
-        shortest_pc: object,
-        accumulated_patterns: list,
-        learner: object,
-        round_num: int,
-        constraints_str: str,
-        parsed: object,
-        blocked_paths: list[str] | None = None,
-    ) -> dict[int, dict] | None:
-        """Compatibility wrapper for the extracted selection service."""
-        return PathSelectionService(self)._reselect_conflicting(
-            segments=segments,
-            current_selections=current_selections,
-            conflict_segments=set(conflict_segs),
-            shortest_pc=shortest_pc,
-            accumulated_patterns=accumulated_patterns,
-            learner=learner,
-            round_number=round_num,
-            constraints_str=constraints_str,
-            parsed=parsed,
-            blocked_paths=blocked_paths,
-        )
 
     @staticmethod
     def _is_memory_leak(bug_type: str) -> bool:
@@ -1285,8 +1140,14 @@ class FPAnalyzer:
     # LLM call helpers
     # ------------------------------------------------------------------
 
-    def _call_llm(self, system_prompt: str, user_prompt: str,
-                  max_tokens: int | None = None) -> str:
+    def _call_llm(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int | None = None,
+        thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+    ) -> str:
         """Make an LLM call and return the raw response text.
 
         *max_tokens* overrides this analyzer's budget for this one call (use it
@@ -1302,6 +1163,28 @@ class FPAnalyzer:
             )
 
         budget = max_tokens or self._max_tokens
+        thinking_override = getattr(self, "_thinking_override", None)
+        effort_override = getattr(
+            self,
+            "_reasoning_effort_override",
+            None,
+        )
+        if current_force_no_thinking() and thinking_override is not True:
+            effective_thinking = False
+        elif thinking_override is not None:
+            effective_thinking = thinking_override
+        elif effort_override is not None:
+            effective_thinking = None
+        else:
+            effective_thinking = (
+                thinking
+                if thinking is not None
+                else current_llm_thinking_mode()
+            )
+        effective_reasoning_effort = (
+            reasoning_effort
+            or (None if effective_thinking is False else effort_override)
+        )
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -1311,6 +1194,8 @@ class FPAnalyzer:
             model=self._model,
             temperature=self._temperature,
             max_tokens=budget,
+            thinking=effective_thinking,
+            reasoning_effort=effective_reasoning_effort,
         )
 
         logger.info("Sending LLM request (model=%s, max_tokens=%d)...",
@@ -1318,9 +1203,23 @@ class FPAnalyzer:
         start = time.monotonic()
         response = self._provider.send(request)
         elapsed = time.monotonic() - start
+        self._last_llm_response_metadata = {
+            "model": response.model,
+            "provider": response.provider,
+            "finish_reason": response.finish_reason,
+            "content_chars": len(response.content or ""),
+            "reasoning_chars": response.reasoning_chars,
+            "usage": dict(response.usage or {}),
+            "response_time_sec": response.response_time,
+            "requested_max_tokens": budget,
+        }
         logger.info(
-            "LLM response received in %.1fs (%d chars, finish_reason=%s)",
-            elapsed, len(response.content or ""), response.finish_reason,
+            "LLM response received in %.1fs (%d chars, %d reasoning chars, "
+            "finish_reason=%s)",
+            elapsed,
+            len(response.content or ""),
+            response.reasoning_chars,
+            response.finish_reason,
         )
         if response.finish_reason in ("length", "max_tokens"):
             logger.warning(

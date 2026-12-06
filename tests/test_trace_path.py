@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +22,8 @@ from pipeline.trace_path import (
     BranchAnchor,
     ExecutedCodeRegion,
     TraceExecution,
+    _coalesce_branch_anchors,
+    _coalesce_bound_branch_anchors,
     build_trace_execution,
 )
 from report.models import ParsedReport, ReportMetadata
@@ -157,6 +160,32 @@ def test_false_branch_anchor_prunes_true_branch_code(
     assert "step 2 (report): dead store" in rendered
     compact = render_trace_execution(trace, catalog)
     assert "Executed CFG expressions" not in compact
+    path_trace = replace(
+        trace,
+        connectivity={
+            "unknown_branches": [{
+                "function_name": "target",
+                "line": 3,
+                "condition": "flag",
+                "cfg_status": "undirected",
+            }],
+        },
+    )
+    path_rendered = render_trace_execution(
+        path_trace,
+        catalog,
+        selected_branch_outcomes=({
+            "branch_id": "target@3",
+            "function_name": "target",
+            "line": 3,
+            "condition": "flag",
+            "outcome": "F",
+        },),
+    )
+    assert "Unresolved branch conditions" not in path_rendered
+    assert "Selected-path branch outcomes" in path_rendered
+    assert "target:3 F flag" in path_rendered
+    assert "global Stage 2 unknown-branch diagnostics omitted" in path_rendered
 
 
 def test_control_statement_span_does_not_make_unselected_body_reachable(
@@ -1012,3 +1041,71 @@ def test_empty_trace_is_explicit_for_location_only_report(tmp_path: Path) -> Non
     assert not trace.has_path
     assert trace.anchors == ()
     assert trace.anchor_coverage["total"] == 0
+
+
+def test_branch_coalescing_prefers_control_direction_over_assume() -> None:
+    assume = BranchAnchor(
+        event_number=1,
+        file="/tmp/source.cpp",
+        line=46,
+        function_name="f",
+        function_id="fid",
+        condition="condition",
+        direction=True,
+        event_kinds=("assume",),
+    )
+    control = BranchAnchor(
+        event_number=2,
+        file="/tmp/source.cpp",
+        line=46,
+        function_name="f",
+        function_id="fid",
+        condition="condition",
+        direction=False,
+        event_kinds=("control",),
+    )
+
+    anchors = _coalesce_branch_anchors([assume, control])
+
+    assert len(anchors) == 1
+    assert anchors[0].direction is False
+    assert anchors[0].event_kinds == ("assume", "control")
+
+
+def test_bound_branch_coalescing_keeps_complete_compound_condition() -> None:
+    complete = BranchAnchor(
+        event_number=5,
+        file="/tmp/source.cpp",
+        line=392,
+        function_name="f",
+        function_id="fid",
+        condition="flag || !verify(ctx, rsv)",
+        direction=False,
+        event_kinds=("assume", "control"),
+        control_block=4,
+        cfg_matched=True,
+        selected_blocks=(6,),
+        excluded_blocks=(5,),
+        candidate_blocks=(5, 6),
+    )
+    fragment = BranchAnchor(
+        event_number=4,
+        file="/tmp/source.cpp",
+        line=393,
+        function_name="f",
+        function_id="fid",
+        condition="verify(ctx, rsv)",
+        direction=False,
+        event_kinds=("assume",),
+        control_block=4,
+        cfg_matched=True,
+        selected_blocks=(6,),
+        excluded_blocks=(5,),
+        candidate_blocks=(5, 6),
+    )
+
+    anchors = _coalesce_bound_branch_anchors([complete, fragment])
+
+    assert len(anchors) == 1
+    assert anchors[0].condition == "flag || !verify(ctx, rsv)"
+    assert anchors[0].event_kinds == ("assume", "control")

@@ -1260,7 +1260,7 @@ def _provider_from_args(args: Any | None):
                 getattr(args, "model", None) or spec.default_model
             ),
             default_max_tokens=2048,
-            default_timeout=getattr(args, "llm_timeout", 120.0),
+            default_timeout=getattr(args, "llm_timeout", None),
         ))
     except Exception:  # noqa: BLE001 - absent provider is an actionable fallback
         logger.exception("cannot construct LLM provider for compile-database fallback")
@@ -1327,7 +1327,7 @@ def _ask_llm(
         model=getattr(args, "model", "") if args is not None else "",
         temperature=0.0,
         max_tokens=1600,
-        timeout=float(getattr(args, "llm_timeout", 120.0)),
+        timeout=getattr(args, "llm_timeout", None),
     ))
     return _parse_llm_proposal(response.content, source_root)
 

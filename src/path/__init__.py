@@ -1,4 +1,4 @@
-"""Path seeds, semantics, relevance, path space, and combination helpers."""
+"""Prompt rendering helpers retained for report completion and optional PoCs."""
 
 from path.rendering import (
     MAX_RENDERED_DECISIONS,

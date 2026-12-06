@@ -12,12 +12,7 @@ from semantic.format_domain import (
     SQLITE_PUBLIC_FORMAT,
     check_format_domain,
 )
-from semantic.invariant_prover import prove_constant_argument_invariant
 from semantic.memory_state import extract_function_memory_states
-from semantic.ownership_state_machine import (
-    OwnershipStateMachine,
-    compose_ownership_effects,
-)
 from graph.pdg.models import FunctionPDG, PDGNode, SDG
 from semantic.llm_solver import SemanticLLMSolver
 from semantic.ir import (
@@ -25,10 +20,8 @@ from semantic.ir import (
     GlobalInvariant,
     InvariantCoverage,
     InvariantScope,
-    OwnershipEffect,
     ProofObligation,
     SemanticContext,
-    SourceRef,
 )
 from llm_client.base import LLMResponse
 
@@ -113,51 +106,6 @@ def test_field_sensitive_memory_state_is_conditional():
     assert effects[0].kind == "initialize"
 
 
-def test_ownership_state_machine_blocks_use_after_consume():
-    effect = OwnershipEffect(
-        effect_id="O:free",
-        caller="caller",
-        callee="free",
-        argument="buffer",
-        source=SourceRef(file="/tmp/a.cpp", line=3),
-        after_success="freed",
-        after_failure="freed",
-    )
-    machine = OwnershipStateMachine()
-    machine.apply(effect, success=True)
-
-    assert machine.check_access("buffer", "dereference") is False
-    assert machine.check_access("buffer", "free") is False
-
-
-def test_ownership_effects_compose_conservatively():
-    first = OwnershipEffect(
-        effect_id="O:1",
-        caller="caller",
-        callee="take",
-        argument="item",
-        source=SourceRef(),
-        before="owned_by_caller",
-        after_success="owned_by_stage",
-        after_failure="owned_by_caller",
-    )
-    second = OwnershipEffect(
-        effect_id="O:2",
-        caller="caller",
-        callee="store",
-        argument="item",
-        source=SourceRef(),
-        before="owned_by_stage",
-        after_success="owned_by_cache",
-        after_failure="owned_by_stage",
-    )
-
-    combined = compose_ownership_effects(first, second)
-
-    assert combined.after_success == "owned_by_cache"
-    assert combined.after_failure == "unknown"
-
-
 def test_format_domain_distinguishes_public_and_internal_sqlite_formats():
     assert check_format_domain('"value=%d"', SQLITE_PUBLIC_FORMAT).status == "holds"
     result = check_format_domain('"%S"', SQLITE_PUBLIC_FORMAT)
@@ -175,32 +123,6 @@ def test_api_contract_requires_literal_format_argument():
     assert result is not None
     assert result.status == "unknown"
     assert default_registry().get("mprintf") is not None
-
-
-def test_constant_argument_prover_marks_only_closed_world_as_proven():
-    sdg = _sdg_with_nodes({
-        "call": PDGNode(
-            id="call",
-            kind="call_expr",
-            expression="queue_push(q, 7)",
-            source_line=3,
-            is_call=True,
-            callee="queue_push",
-            actual_params=["q", "7"],
-        ),
-    })
-    observed = prove_constant_argument_invariant(
-        sdg, "queue_push", 1, "7", closed_world=False,
-    )
-    proven = prove_constant_argument_invariant(
-        sdg, "queue_push", 1, "7", closed_world=True,
-    )
-    refuted = prove_constant_argument_invariant(
-        sdg, "queue_push", 1, "8", closed_world=True,
-    )
-    assert observed.status == "observed"
-    assert proven.status == "proven"
-    assert refuted.status == "refuted"
 
 
 def test_field_invariant_prover_detects_guarded_null_state():

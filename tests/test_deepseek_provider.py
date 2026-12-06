@@ -32,6 +32,15 @@ class TestDeepSeekProviderHappyPath:
         assert response.provider == "deepseek"
         assert response.model == "deepseek-chat"
         assert response.usage is not None
+        MockOpenAI.assert_called_once_with(
+            api_key=deepseek_config.api_key,
+            base_url="https://api.deepseek.com",
+            max_retries=0,
+        )
+        request_options = (
+            mock_client.chat.completions.create.call_args.kwargs
+        )
+        assert "timeout" not in request_options
 
     @patch("llm_client.deepseek_provider.OpenAI")
     def test_send_custom_model(self, MockOpenAI, deepseek_config):
@@ -46,6 +55,55 @@ class TestDeepSeekProviderHappyPath:
 
         assert response.content == "Mock GPT response"
         assert response.model == "deepseek-reasoner"
+
+    @patch("llm_client.deepseek_provider.OpenAI")
+    def test_send_can_disable_thinking(
+        self,
+        MockOpenAI,
+        deepseek_config,
+    ):
+        mock_client = MockOpenAI.return_value
+        mock_client.chat.completions.create.return_value = mock_openai_response(
+            model="deepseek-reasoner"
+        )
+
+        provider = ProviderFactory.create(deepseek_config)
+        provider.send(LLMRequest(
+            prompt="Validate the candidate.",
+            model="deepseek-reasoner",
+            thinking=False,
+        ))
+
+        request_options = (
+            mock_client.chat.completions.create.call_args.kwargs
+        )
+        assert request_options["extra_body"] == {
+            "thinking": {"type": "disabled"},
+        }
+
+    @patch("llm_client.deepseek_provider.OpenAI")
+    def test_send_forwards_reasoning_effort(
+        self,
+        MockOpenAI,
+        deepseek_config,
+    ):
+        mock_client = MockOpenAI.return_value
+        mock_client.chat.completions.create.return_value = mock_openai_response(
+            model="deepseek-reasoner"
+        )
+
+        provider = ProviderFactory.create(deepseek_config)
+        provider.send(LLMRequest(
+            prompt="Validate the candidate.",
+            model="deepseek-reasoner",
+            reasoning_effort="low",
+        ))
+
+        request_options = (
+            mock_client.chat.completions.create.call_args.kwargs
+        )
+        assert request_options["reasoning_effort"] == "low"
+        assert "extra_body" not in request_options
 
 
 class TestDeepSeekProviderErrors:

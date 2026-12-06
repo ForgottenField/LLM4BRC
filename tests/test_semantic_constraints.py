@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from pipeline.execution_constraints import ConstraintRepresentation
+from pipeline.path_constraint_ir import PathConstraintIRSet
 from pipeline.function_catalog import FunctionCatalog, FunctionTarget
 from pipeline.semantic_constraints import (
     _container_state_effects,
@@ -14,6 +14,7 @@ from pipeline.semantic_constraints import (
     _object_invariant_facts,
     _pointer_variables,
     _simple_call_effects,
+    _switch_domains,
     recover_semantic_constraints,
 )
 from pipeline.trace_path import ExecutedCodeRegion, TraceExecution
@@ -100,7 +101,7 @@ def test_recovery_builds_typed_summaries_from_trace_scope() -> None:
         ".",
         trace_execution=trace,
         critical_analysis=critical,
-        constraint_representation=ConstraintRepresentation(),
+            path_constraint_ir=PathConstraintIRSet(),
         function_catalog=catalog,
         sdg=None,
     )
@@ -168,7 +169,7 @@ def test_recovery_reports_counts_without_function_caps() -> None:
         ".",
         trace_execution=None,
         critical_analysis=None,
-        constraint_representation=ConstraintRepresentation(),
+            path_constraint_ir=PathConstraintIRSet(),
         function_catalog=catalog,
         sdg=None,
     )
@@ -199,7 +200,7 @@ def test_zero_comparison_is_not_treated_as_boundary_nullability() -> None:
         ".",
         trace_execution=None,
         critical_analysis=None,
-        constraint_representation=ConstraintRepresentation(),
+            path_constraint_ir=PathConstraintIRSet(),
         function_catalog=catalog,
         sdg=None,
     )
@@ -420,3 +421,56 @@ def test_mbedtls_mpi_object_invariant_is_recovered() -> None:
     assert invariants[0][2]["object"] == "X"
     assert invariants[0][2]["size_field"] == "n"
     assert invariants[0][2]["pointer_field"] == "p"
+
+
+def test_bitfield_filter_invariant_is_recovered_for_member_function() -> None:
+    target = _target(
+        "bitfield",
+        "aria2::BitfieldMan::getCompletedLength",
+        "\n".join([
+            "int BitfieldMan::getCompletedLength(bool useFilter) {",
+            "  if (useFilter && filterEnabled_) {",
+            "    return filterBitfield_ != nullptr;",
+            "  }",
+            "  return 0;",
+            "}",
+        ]),
+    )
+
+    invariants = _object_invariant_facts(
+        target,
+        {
+            line: target.source_at(line)
+            for line in range(1, 6)
+        },
+    )
+
+    invariant = next(
+        item for item in invariants
+        if item[2].get("type_name") == "BitfieldMan"
+    )
+    assert invariant[2]["antecedent_field"] == "filterEnabled_"
+    assert invariant[2]["consequent_field"] == "filterBitfield_"
+
+
+def test_single_case_type_switch_is_treated_as_closed_enum_domain() -> None:
+    domains = _switch_domains(
+        {
+            1: "void init(grpc_byte_buffer_reader* reader) {",
+            2: "  switch (reader->buffer_in->type) {",
+            3: "    case GRPC_BB_RAW:",
+            4: "      reader->buffer_out = reader->buffer_in;",
+            5: "      break;",
+            6: "  }",
+            7: "}",
+        },
+        1,
+    )
+
+    assert domains == [(
+        "reader->buffer_in->type",
+        ["GRPC_BB_RAW"],
+        2,
+        "switch (reader->buffer_in->type)",
+        True,
+    )]

@@ -17,12 +17,17 @@ def build_index_isolated(
     *,
     compile_commands: str | Path | None = None,
     timeout: float = 30.0,
+    build_analysis: bool = True,
+    start_method: str | None = None,
 ) -> tuple[CodeIndex | None, str]:
     """Build an index in a child process and contain native parser failures."""
     # A fresh fork is safe here: the worker is started before LLM networking or
     # other background threads, and it avoids re-importing the caller's __main__
     # on POSIX.  Windows has no fork and uses spawn.
-    method = "fork" if sys.platform != "win32" else "spawn"
+    method = (
+        start_method
+        or ("fork" if sys.platform != "win32" else "spawn")
+    )
     context = multiprocessing.get_context(method)
     receiver, sender = context.Pipe(duplex=False)
     process = context.Process(
@@ -31,6 +36,7 @@ def build_index_isolated(
             [str(path) for path in source_files],
             str(source_root),
             str(compile_commands) if compile_commands is not None else None,
+            build_analysis,
             sender,
         ),
         daemon=True,
@@ -69,6 +75,7 @@ def _worker(
     files: list[str],
     root: str,
     compile_commands: str | None,
+    build_analysis: bool,
     sender,
 ) -> None:
     try:
@@ -76,6 +83,7 @@ def _worker(
             files,
             root,
             compile_commands=compile_commands,
+            build_analysis=build_analysis,
         )
     except BaseException as exc:  # noqa: BLE001 - report child failures to parent
         sender.send(("error", f"{type(exc).__name__}: {exc}"))

@@ -145,7 +145,7 @@ class SemanticLLMSolver:
         model: str = "",
         temperature: float = 0.0,
         max_tokens: int = 4096,
-        timeout: float = 120.0,
+        timeout: float | None = None,
     ) -> None:
         self._provider = provider
         self._model = model

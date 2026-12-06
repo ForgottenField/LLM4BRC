@@ -10,8 +10,8 @@ The bridge is the seam that lets a formats refactor land without rewriting the
   branch direction; the rendered dicts must simply not carry those fields, so
   the stages that look for them find nothing and stay conservative.  Inventing
   values so CodeQL input "looks like" a CSA path is how a false TP gets
-  certified, and CLAUDE.md is explicit that a missing signal must produce the
-  conservative default, never a confident one.
+  certified.  The contract in ``docs/report-frontend.md`` requires a missing
+  signal to produce the conservative default, never a confident one.
 """
 
 from __future__ import annotations
